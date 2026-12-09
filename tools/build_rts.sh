@@ -48,7 +48,9 @@ echo "[RTS] Compiling GNAT minimal Zero-Footprint runtime units for x86_64-elf..
   "${CC}" "${CFLAGS[@]}" "${ADAINC}/s-maccod.ads"
   "${CC}" "${CFLAGS[@]}" "${ADAINC}/a-unccon.ads"
   "${CC}" "${CFLAGS[@]}" "${ADAINC}/s-unstyp.ads"
+  "${CC}" "${CFLAGS[@]}" "${ADAINC}/s-parame.ads"
   "${CC}" "${APP_FLAGS[@]}" "${ADAINC}/last_chance_handler.adb"
+  "${CC}" "${CFLAGS[@]}" "-gnatec=${RTS_DIR}/gnat.adc" "${ADAINC}/s-secsta.adb"
   "${CC}" "${APP_FLAGS[@]}" "${ADAINC}/gnat_mem_builtins.adb"
 
   "${AR}" rcs libgnat.a ./*.o

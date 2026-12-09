@@ -5,7 +5,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RTS_DIR="${REPO_ROOT}/runtime"
 BUILD_DIR="${REPO_ROOT}/boot/build"
 OBJ_DIR="${BUILD_DIR}/obj"
-ISO_ROOT="${BUILD_DIR}/isoroot"
+ISO_ROOT1="${BUILD_DIR}/isoroot_node1"
+ISO_ROOT2="${BUILD_DIR}/isoroot_node2"
 
 X86_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" | sort | tail -n 1)"
 if [[ -z "${X86_TOOLCHAIN_DIR}" ]]; then
@@ -18,13 +19,12 @@ CC="${X86_BIN}/x86_64-elf-gcc"
 LD="${X86_BIN}/x86_64-elf-ld"
 GNATBIND="${X86_BIN}/x86_64-elf-gnatbind"
 
-# Ensure minimal Zero-Footprint bare-metal runtime is up to date
 "${REPO_ROOT}/tools/build_rts.sh" >/dev/null
 
 rm -rf "${BUILD_DIR}"
-mkdir -p "${OBJ_DIR}" "${ISO_ROOT}/boot/grub"
+mkdir -p "${OBJ_DIR}" "${ISO_ROOT1}/boot/grub" "${ISO_ROOT2}/boot/grub"
 
-echo "[BARE-METAL] Assembling Multiboot2 entry & SMP AP trampoline..."
+echo "[BARE-METAL] Assembling Multiboot2 W^X entry & SMP AP trampoline..."
 "${CC}" -c -O2 -mno-red-zone -fno-pic -fno-pie \
   "${REPO_ROOT}/boot/multiboot2_entry.S" \
   -o "${OBJ_DIR}/multiboot2_entry.o"
@@ -32,6 +32,7 @@ echo "[BARE-METAL] Assembling Multiboot2 entry & SMP AP trampoline..."
 SRC_INCLUDES=(
   "-I${REPO_ROOT}/tenancy"
   "-I${REPO_ROOT}/crypto"
+  "-I${REPO_ROOT}/crypto/sparknacl"
   "-I${REPO_ROOT}/auth"
   "-I${REPO_ROOT}/sharding"
   "-I${REPO_ROOT}/scheduler"
@@ -39,6 +40,7 @@ SRC_INCLUDES=(
   "-I${REPO_ROOT}/memory"
   "-I${REPO_ROOT}/engine"
   "-I${REPO_ROOT}/protocol"
+  "-I${REPO_ROOT}/replication"
   "-I${REPO_ROOT}/workers"
   "-I${REPO_ROOT}/management"
   "-I${REPO_ROOT}/arch/x86_64"
@@ -56,17 +58,39 @@ ADA_FLAGS=(
   "${SRC_INCLUDES[@]}"
 )
 
+SPARKNACL_UNITS=(
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-utils.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-car.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-core.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-stream.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-mac.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-scalar.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-hashing.ads"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-hashing-sha2_common.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-hashing-sha256.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-hashing-sha512.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-hkdf.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-secretbox.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-cryptobox.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-sign-utils.adb"
+  "${REPO_ROOT}/crypto/sparknacl/sparknacl-sign.adb"
+)
+
 ADA_UNITS=(
   "${REPO_ROOT}/tenancy/nakedkv_types.adb"
   "${REPO_ROOT}/crypto/nakedkv_hash.adb"
+  "${REPO_ROOT}/crypto/nakedkv_crypto.adb"
   "${REPO_ROOT}/tenancy/nakedkv_tenancy.adb"
   "${REPO_ROOT}/auth/nakedkv_auth.adb"
   "${REPO_ROOT}/sharding/nakedkv_sharding.adb"
+  "${REPO_ROOT}/sharding/nakedkv_placement.adb"
   "${REPO_ROOT}/scheduler/nakedkv_scheduler.adb"
   "${REPO_ROOT}/metrics/nakedkv_metrics.adb"
   "${REPO_ROOT}/memory/nakedkv_memory.adb"
   "${REPO_ROOT}/engine/nakedkv_engine.adb"
   "${REPO_ROOT}/protocol/nakedkv_resp.adb"
+  "${REPO_ROOT}/replication/nakedkv_replication.adb"
   "${REPO_ROOT}/workers/nakedkv_workers.adb"
   "${REPO_ROOT}/management/nakedkv_mgmt.adb"
   "${REPO_ROOT}/arch/x86_64/nakedkv_x86_io.adb"
@@ -74,14 +98,15 @@ ADA_UNITS=(
   "${REPO_ROOT}/arch/x86_64/nakedkv_platform.adb"
   "${REPO_ROOT}/drivers/nakedkv_pci.adb"
   "${REPO_ROOT}/drivers/nakedkv_virtio_net.adb"
+  "${REPO_ROOT}/drivers/nakedkv_watchdog.adb"
   "${REPO_ROOT}/network/nakedkv_bare_net.adb"
   "${REPO_ROOT}/boot/nakedkv_kernel.adb"
 )
 
-echo "[BARE-METAL] Compiling verified SPARK engine & x86-64 hardware layers..."
+echo "[BARE-METAL] Compiling SPARKNaCl 4.0.1, verified SPARK engine & x86-64 layers..."
 (
   cd "${OBJ_DIR}"
-  for unit in "${ADA_UNITS[@]}"; do
+  for unit in "${SPARKNACL_UNITS[@]}" "${ADA_UNITS[@]}"; do
     "${CC}" "${ADA_FLAGS[@]}" "${unit}"
   done
 
@@ -92,7 +117,7 @@ echo "[BARE-METAL] Compiling verified SPARK engine & x86-64 hardware layers..."
 
 LIBGCC="$("${CC}" -mno-red-zone -print-libgcc-file-name)"
 
-echo "[BARE-METAL] Linking standalone ELF64 machine image (nakedkv.elf)..."
+echo "[BARE-METAL] Linking standalone W^X ELF64 machine image (nakedkv.elf)..."
 "${LD}" -T "${REPO_ROOT}/boot/linker.ld" --gc-sections -nostdlib \
   -o "${BUILD_DIR}/nakedkv.elf" \
   "${OBJ_DIR}"/*.o \
@@ -103,22 +128,30 @@ echo "[BARE-METAL] Verifying Multiboot2 header compliance..."
 x86_64-elf-grub-file --is-x86-multiboot2 "${BUILD_DIR}/nakedkv.elf"
 echo "  -> Multiboot2 header VALID."
 
-cp "${BUILD_DIR}/nakedkv.elf" "${ISO_ROOT}/boot/nakedkv.elf"
-cat > "${ISO_ROOT}/boot/grub/grub.cfg" << 'EOF'
+build_node_iso() {
+  local node_id="$1"
+  local iso_root="$2"
+  local out_iso="$3"
+
+  cp "${BUILD_DIR}/nakedkv.elf" "${iso_root}/boot/nakedkv.elf"
+  cat > "${iso_root}/boot/grub/grub.cfg" << EOF
 serial --unit=0 --speed=115200
 terminal_input serial console
 terminal_output serial console
 set timeout=0
 set default=0
 
-menuentry "NakedKV Bare-Metal Appliance" {
-    multiboot2 /boot/nakedkv.elf
+menuentry "NakedKV Bare-Metal Appliance (Node ${node_id})" {
+    multiboot2 /boot/nakedkv.elf node=${node_id}
     boot
 }
 EOF
+  x86_64-elf-grub-mkrescue -o "${out_iso}" "${iso_root}" 2>/dev/null
+}
 
-echo "[BARE-METAL] Creating bootable Multiboot2 appliance image (nakedkv.iso)..."
-x86_64-elf-grub-mkrescue -o "${BUILD_DIR}/nakedkv.iso" "${ISO_ROOT}" 2>/dev/null
+echo "[BARE-METAL] Creating bootable Multiboot2 appliance images (Node 1 & Node 2)..."
+build_node_iso 1 "${ISO_ROOT1}" "${BUILD_DIR}/nakedkv.iso"
+build_node_iso 2 "${ISO_ROOT2}" "${BUILD_DIR}/nakedkv_node2.iso"
 
-ls -lh "${BUILD_DIR}/nakedkv.elf" "${BUILD_DIR}/nakedkv.iso"
-echo "[BARE-METAL] Build succeeded: ${BUILD_DIR}/nakedkv.iso"
+ls -lh "${BUILD_DIR}/nakedkv.elf" "${BUILD_DIR}/nakedkv.iso" "${BUILD_DIR}/nakedkv_node2.iso"
+echo "[BARE-METAL] Build succeeded."

@@ -1,31 +1,39 @@
+with NakedKV_Tenancy;  use NakedKV_Tenancy;
 with NakedKV_Auth;     use NakedKV_Auth;
 with NakedKV_Sharding; use NakedKV_Sharding;
 with NakedKV_RESP;     use NakedKV_RESP;
 with NakedKV_Platform; use NakedKV_Platform;
-with NakedKV_Serial;   use NakedKV_Serial;
 with NakedKV_X86_IO;   use NakedKV_X86_IO;
 
 package body NakedKV_Bare_Net is
 
-   Our_MAC : MAC_Address := (others => 0);
-   Our_IP  : IPv4_Addr   := Default_Appliance_IP;
-   IP_ID   : Unsigned_16 := 1;
+   Our_MAC          : MAC_Address    := (others => 0);
+   Our_IP           : IPv4_Addr      := Default_Appliance_IP;
+   Our_Ident_Seed   : Bytes_32_Array := (others => 0);
+   IP_ID            : Unsigned_16    := 1;
+   Entropy_Counter  : Unsigned_64    := 1;
 
-   Max_TCP_Conns : constant := 8;
-   Max_Rx_Stream : constant := 2048;
+   Max_TCP_Conns       : constant := 12;
+   Max_Rx_Stream       : constant := 2048;
+   Max_Frames_Per_Poll : constant := 4; --  M8 per-poll work quantum preventing TCP stream monopolization
 
    type TCP_State is (TCP_Closed, TCP_Established);
 
+   type Port_Role is (Port_Data_Plain, Port_Mgmt_Signed, Port_Data_AEAD);
+
    type TCP_Connection is record
-      State     : TCP_State       := TCP_Closed;
-      Peer_MAC  : MAC_Address     := (others => 0);
-      Peer_IP   : IPv4_Addr       := (others => 0);
-      Peer_Port : Unsigned_16     := 0;
-      Rcv_Nxt   : Unsigned_32     := 0;
-      Snd_Nxt   : Unsigned_32     := 16#4E4B_5600#;
-      Session   : Session_Context := Unauthenticated_Session;
-      Rx_Buf    : Byte_Array (1 .. Max_Rx_Stream) := (others => 0);
-      Rx_Len    : Natural         := 0;
+      State      : TCP_State            := TCP_Closed;
+      Role       : Port_Role            := Port_Data_Plain;
+      Local_Port : Unsigned_16          := Default_RESP_Port;
+      Peer_MAC   : MAC_Address          := (others => 0);
+      Peer_IP    : IPv4_Addr            := (others => 0);
+      Peer_Port  : Unsigned_16          := 0;
+      Rcv_Nxt    : Unsigned_32          := 0;
+      Snd_Nxt    : Unsigned_32          := 16#4E4B_5600#;
+      Session    : Session_Context      := Unauthenticated_Session;
+      AEAD_Chan  : AEAD_Channel_Context := Empty_AEAD_Channel;
+      Rx_Buf     : Byte_Array (1 .. Max_Rx_Stream) := (others => 0);
+      Rx_Len     : Natural              := 0;
    end record;
 
    Conns : array (1 .. Max_TCP_Conns) of TCP_Connection;
@@ -53,15 +61,54 @@ package body NakedKV_Bare_Net is
    end AP_Shard_Executor;
 
    procedure Init_Network_Stack
-     (Local_MAC : MAC_Address;
-      Local_IP  : IPv4_Addr := Default_Appliance_IP)
+     (Local_MAC         : MAC_Address;
+      Server_Ident_Seed : Bytes_32_Array;
+      Local_IP          : IPv4_Addr := Default_Appliance_IP)
    is
    begin
-      Our_MAC := Local_MAC;
-      Our_IP  := Local_IP;
-      Conns   := (others => (others => <>));
+      Our_MAC        := Local_MAC;
+      Our_IP         := Local_IP;
+      Our_Ident_Seed := Server_Ident_Seed;
+      Conns          := (others => (others => <>));
       Register_AP_Job_Handler (AP_Shard_Executor'Access);
    end Init_Network_Stack;
+
+   procedure Release_Conn_Slot
+     (Inst : in out NakedKV_Instance;
+      Slot : Positive)
+   is
+   begin
+      if Conns (Slot).Session.Authenticated
+        and then Conns (Slot).Session.Tenant in Tenant_ID
+      then
+         Close_Connection (Inst.Tenants, Conns (Slot).Session.Tenant);
+      end if;
+      Sanitize_AEAD_Channel (Conns (Slot).AEAD_Chan);
+      Conns (Slot) := (others => <>);
+   end Release_Conn_Slot;
+
+   procedure Generate_Ephemeral_Entropy (Out_32 : out Bytes_32_Array) is
+      T1               : constant Unsigned_64 := Read_TSC;
+      EAX, EBX, ECX, D : Unsigned_32;
+      Has_RR           : Boolean;
+      Ok               : Boolean;
+      Rnd              : Unsigned_64;
+   begin
+      Out_32 := (others => 0);
+      Entropy_Counter := Entropy_Counter + 1;
+      CPUID (1, 0, EAX, EBX, ECX, D);
+      Has_RR := (ECX and Shift_Left (1, 30)) /= 0;
+      Try_Hardware_RdRand (Has_RR, Ok, Rnd);
+      if not Ok then
+         Rnd := T1 * 16#9E37_79B9_7F4A_7C15#;
+      end if;
+      for B in 0 .. 7 loop
+         Out_32 (1 + B)  := Byte (Shift_Right (T1, B * 8) and 16#FF#);
+         Out_32 (9 + B)  := Byte (Shift_Right (Rnd, B * 8) and 16#FF#);
+         Out_32 (17 + B) := Byte (Shift_Right (Entropy_Counter, B * 8) and 16#FF#);
+         Out_32 (25 + B) := Byte (Shift_Right (T1 xor Rnd, B * 8) and 16#FF#);
+      end loop;
+   end Generate_Ephemeral_Entropy;
 
    function Get_BE16 (B : Byte_Array; Off : Positive) return Unsigned_16 is
    begin
@@ -122,7 +169,7 @@ package body NakedKV_Bare_Net is
       Sum := Sum + Unsigned_32 (Get_BE16 (Src_IP, 3));
       Sum := Sum + Unsigned_32 (Get_BE16 (Dst_IP, 1));
       Sum := Sum + Unsigned_32 (Get_BE16 (Dst_IP, 3));
-      Sum := Sum + 6; --  IPPROTO_TCP
+      Sum := Sum + 6;
       Sum := Sum + Unsigned_32 (Seg_Len);
 
       while Idx + 1 <= TCP_Seg'Last loop
@@ -139,9 +186,6 @@ package body NakedKV_Bare_Net is
       return not Unsigned_16 (Sum and 16#FFFF#);
    end TCP_Checksum;
 
-   ---------------------------------------------------------------------------
-   --  ARP Request Handler (EtherType 0x0806)                               --
-   ---------------------------------------------------------------------------
    procedure Handle_ARP (Rx : Byte_Array; Rx_Len : Natural) is
       Tx   : Byte_Array (1 .. 42) := (others => 0);
       Sent : Boolean;
@@ -149,7 +193,6 @@ package body NakedKV_Bare_Net is
       if Rx_Len < 42 then
          return;
       end if;
-      --  HTYPE=1 (Ethernet), PTYPE=0x0800 (IPv4), OPER=1 (ARP Request)
       if Get_BE16 (Rx, 15) /= 1
         or else Get_BE16 (Rx, 17) /= 16#0800#
         or else Get_BE16 (Rx, 21) /= 1
@@ -161,17 +204,15 @@ package body NakedKV_Bare_Net is
          return;
       end if;
 
-      --  Ethernet Header
-      Tx (1 .. 6)   := Rx (23 .. 28); --  Dst MAC = Sender MAC
-      Tx (7 .. 12)  := Our_MAC;
+      Tx (1 .. 6)  := Rx (23 .. 28);
+      Tx (7 .. 12) := Our_MAC;
       Put_BE16 (Tx, 13, 16#0806#);
 
-      --  ARP Reply Payload
       Put_BE16 (Tx, 15, 1);
       Put_BE16 (Tx, 17, 16#0800#);
       Tx (19) := 6;
       Tx (20) := 4;
-      Put_BE16 (Tx, 21, 2); --  OPER = 2 (Reply)
+      Put_BE16 (Tx, 21, 2);
       Tx (23 .. 28) := Our_MAC;
       Tx (29 .. 32) := Our_IP;
       Tx (33 .. 38) := Rx (23 .. 28);
@@ -180,15 +221,12 @@ package body NakedKV_Bare_Net is
       Transmit_Frame (Tx, 42, Sent);
    end Handle_ARP;
 
-   ---------------------------------------------------------------------------
-   --  Send IPv4 Packet Helper                                              --
-   ---------------------------------------------------------------------------
    procedure Send_IPv4_Packet
-     (Dst_MAC  : MAC_Address;
-      Dst_IP   : IPv4_Addr;
-      Proto    : Byte;
-      Payload  : Byte_Array;
-      Pay_Len  : Natural)
+     (Dst_MAC : MAC_Address;
+      Dst_IP  : IPv4_Addr;
+      Proto   : Byte;
+      Payload : Byte_Array;
+      Pay_Len : Natural)
    is
       Total_IP : constant Natural := 20 + Pay_Len;
       Eth_Len  : constant Natural := 14 + Total_IP;
@@ -204,14 +242,13 @@ package body NakedKV_Bare_Net is
       Tx (7 .. 12) := Our_MAC;
       Put_BE16 (Tx, 13, 16#0800#);
 
-      --  IPv4 20-Byte Header
       Tx (15) := 16#45#;
       Tx (16) := 0;
       Put_BE16 (Tx, 17, Unsigned_16 (Total_IP));
       Put_BE16 (Tx, 19, IP_ID);
       IP_ID := IP_ID + 1;
-      Put_BE16 (Tx, 21, 16#4000#); --  Don't Fragment
-      Tx (23) := 64;               --  TTL
+      Put_BE16 (Tx, 21, 16#4000#);
+      Tx (23) := 64;
       Tx (24) := Proto;
       Put_BE16 (Tx, 25, 0);
       Tx (27 .. 30) := Our_IP;
@@ -229,9 +266,6 @@ package body NakedKV_Bare_Net is
       Transmit_Frame (Tx (1 .. Eth_Len), Eth_Len, Sent);
    end Send_IPv4_Packet;
 
-   ---------------------------------------------------------------------------
-   --  Send TCP Segment Helper                                              --
-   ---------------------------------------------------------------------------
    procedure Send_TCP_Segment
      (Dst_MAC  : MAC_Address;
       Dst_IP   : IPv4_Addr;
@@ -255,11 +289,11 @@ package body NakedKV_Bare_Net is
       Put_BE16 (Seg, 3, Dst_Port);
       Put_BE32 (Seg, 5, Seq_Num);
       Put_BE32 (Seg, 9, Ack_Num);
-      Seg (13) := 16#50#; --  Data offset = 5 (20 bytes)
+      Seg (13) := 16#50#;
       Seg (14) := Flags;
-      Put_BE16 (Seg, 15, 16_384); --  Window
-      Put_BE16 (Seg, 17, 0);      --  Checksum placeholder
-      Put_BE16 (Seg, 19, 0);      --  Urgent pointer
+      Put_BE16 (Seg, 15, 16_384);
+      Put_BE16 (Seg, 17, 0);
+      Put_BE16 (Seg, 19, 0);
 
       if Data_Len > 0 then
          for I in 0 .. Data_Len - 1 loop
@@ -273,9 +307,26 @@ package body NakedKV_Bare_Net is
       Send_IPv4_Packet (Dst_MAC, Dst_IP, 6, Seg (1 .. Seg_Len), Seg_Len);
    end Send_TCP_Segment;
 
-   ---------------------------------------------------------------------------
-   --  Multicore Shard-Routed Command Execution                             --
-   ---------------------------------------------------------------------------
+   procedure Shift_Rx_Buffer (Slot : Positive; Consumed : Natural) is
+   begin
+      if Consumed < Conns (Slot).Rx_Len then
+         declare
+            Rem_B : constant Natural := Conns (Slot).Rx_Len - Consumed;
+         begin
+            for K in 1 .. Rem_B loop
+               Conns (Slot).Rx_Buf (K) := Conns (Slot).Rx_Buf (Consumed + K);
+            end loop;
+            for K in Rem_B + 1 .. Conns (Slot).Rx_Len loop
+               Conns (Slot).Rx_Buf (K) := 0;
+            end loop;
+            Conns (Slot).Rx_Len := Rem_B;
+         end;
+      else
+         Conns (Slot).Rx_Buf := (others => 0);
+         Conns (Slot).Rx_Len := 0;
+      end if;
+   end Shift_Rx_Buffer;
+
    procedure Execute_Routed_On_Owner_Core
      (Inst       : aliased in out NakedKV_Instance;
       Sess       : in out Session_Context;
@@ -287,7 +338,22 @@ package body NakedKV_Bare_Net is
       Target_Core : Core_ID := 0;
       Exec_LAPIC  : Unsigned_8;
    begin
-      --  Determine target core if authenticated single-key operation
+      if Arg_Equals_Upper (Cmd.Args (1), "NAKEDINFO") then
+         Encode_Simple_String ("NakedKV-BareMetal-x86_64-WX-AEAD-SMP-OK", Resp);
+         return;
+      elsif Arg_Equals_Upper (Cmd.Args (1), "CORESTATS") then
+         declare
+            Active_AP_Ops : constant Unsigned_64 :=
+              Core_Tasks_Exec (1) + Core_Tasks_Exec (2) + Core_Tasks_Exec (3);
+         begin
+            Encode_Integer (Integer_64 (Active_AP_Ops), Resp);
+            return;
+         end;
+      elsif Arg_Equals_Upper (Cmd.Args (1), "QUIT") then
+         Encode_Simple_String ("OK", Resp);
+         return;
+      end if;
+
       if Sess.Authenticated
         and then Sess.Tenant in Tenant_ID
         and then Cmd.Argc >= 2
@@ -309,7 +375,6 @@ package body NakedKV_Bare_Net is
          Execute_Command (Inst, Sess, Cmd, Now_Ticks, Wire_Bytes, Resp);
          Core_Tasks_Exec (0) := Core_Tasks_Exec (0) + 1;
       else
-         --  Route execution to authoritative Application Processor Core!
          Pending_Inst_Ptr := Inst'Unchecked_Access;
          Pending_Sess     := Sess;
          Pending_Cmd      := Cmd;
@@ -326,10 +391,215 @@ package body NakedKV_Bare_Net is
    end Execute_Routed_On_Owner_Core;
 
    ---------------------------------------------------------------------------
-   --  TCP Segment Processor (Port 6379)                                    --
+   --  Protocol Processors per Port Role (:6379, :6380, :6381)              --
+   ---------------------------------------------------------------------------
+   procedure Process_Plain_RESP_Stream
+     (Inst      : aliased in out NakedKV_Instance;
+      Slot      : Positive;
+      Now_Ticks : Tick_Type;
+      Tx_Out    : in out Byte_Array;
+      Tx_Len    : in out Natural)
+   is
+      Frames_Done : Natural := 0;
+   begin
+      while Conns (Slot).Rx_Len > 0 and then Frames_Done < Max_Frames_Per_Poll loop
+         declare
+            P_Stat   : Parse_Status;
+            Consumed : Natural;
+            Cmd      : Parsed_Command;
+            Resp     : Encoded_Response;
+         begin
+            Parse_Next_Frame
+              (Conns (Slot).Rx_Buf (1 .. Conns (Slot).Rx_Len),
+               P_Stat, Consumed, Cmd);
+            exit when P_Stat = Parse_Incomplete;
+
+            if P_Stat /= Parse_OK then
+               Encode_Error ("ERR Protocol error in RESP2 frame", Resp);
+               Conns (Slot).Rx_Buf := (others => 0);
+               Conns (Slot).Rx_Len := 0;
+            else
+               Execute_Routed_On_Owner_Core
+                 (Inst, Conns (Slot).Session, Cmd, Now_Ticks, Consumed, Resp);
+               Zeroize_Command (Cmd);
+               Shift_Rx_Buffer (Slot, Consumed);
+            end if;
+
+            Frames_Done := Frames_Done + 1;
+            if Tx_Len + Resp.Len <= Tx_Out'Length then
+               for K in 1 .. Resp.Len loop
+                  Tx_Out (Tx_Len + K) := Resp.Bytes (K);
+               end loop;
+               Tx_Len := Tx_Len + Resp.Len;
+            end if;
+         end;
+      end loop;
+   end Process_Plain_RESP_Stream;
+
+   --  Port :6380 — Ed25519-Signed Management & Cluster Stream:
+   --    Wire Frame: [2B BE Frame_Len || Signed_Frame (73..584 B)]
+   procedure Process_Signed_Mgmt_Stream
+     (Inst   : in out NakedKV_Instance;
+      Mgmt   : in out Mgmt_State;
+      Slot   : Positive;
+      Tx_Out : in out Byte_Array;
+      Tx_Len : in out Natural)
+   is
+   begin
+      while Conns (Slot).Rx_Len >= 2 loop
+         declare
+            F_Len : constant Natural :=
+              Natural (Conns (Slot).Rx_Buf (1)) * 256 +
+              Natural (Conns (Slot).Rx_Buf (2));
+            Resp  : Encoded_Response;
+         begin
+            if F_Len not in 73 .. 584 then
+               Encode_Error ("ERR Invalid signed management frame length", Resp);
+               Conns (Slot).Rx_Buf := (others => 0);
+               Conns (Slot).Rx_Len := 0;
+               if Tx_Len + Resp.Len <= Tx_Out'Length then
+                  for K in 1 .. Resp.Len loop
+                     Tx_Out (Tx_Len + K) := Resp.Bytes (K);
+                  end loop;
+                  Tx_Len := Tx_Len + Resp.Len;
+               end if;
+               exit;
+            end if;
+
+            exit when Conns (Slot).Rx_Len < 2 + F_Len;
+
+            Execute_Signed_Management_Frame
+              (Inst         => Inst,
+               Mgmt         => Mgmt,
+               Signed_Frame => Conns (Slot).Rx_Buf (3 .. 2 + F_Len),
+               Resp         => Resp);
+
+            Shift_Rx_Buffer (Slot, 2 + F_Len);
+
+            if Tx_Len + Resp.Len <= Tx_Out'Length then
+               for K in 1 .. Resp.Len loop
+                  Tx_Out (Tx_Len + K) := Resp.Bytes (K);
+               end loop;
+               Tx_Len := Tx_Len + Resp.Len;
+            end if;
+         end;
+      end loop;
+   end Process_Signed_Mgmt_Stream;
+
+   --  Port :6381 — X25519 + Ed25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD
+   procedure Process_AEAD_Encrypted_Stream
+     (Inst        : aliased in out NakedKV_Instance;
+      Slot        : Positive;
+      Now_Ticks   : Tick_Type;
+      Tx_Out      : in out Byte_Array;
+      Tx_Len      : in out Natural;
+      Abort_Close : out Boolean)
+   is
+      Frames_Done : Natural := 0;
+   begin
+      Abort_Close := False;
+
+      --  Phase 1: X25519 + Ed25519 Authenticated Key Exchange
+      if not Conns (Slot).AEAD_Chan.Established then
+         if Conns (Slot).Rx_Len < 32 then
+            return;
+         end if;
+
+         declare
+            Cli_PK       : constant Bytes_32_Array := Conns (Slot).Rx_Buf (1 .. 32);
+            Eph_Entropy  : Bytes_32_Array;
+            Server_Hello : Bytes_96_Array;
+         begin
+            Generate_Ephemeral_Entropy (Eph_Entropy);
+            Server_Accept_Encrypted_Handshake
+              (Client_Eph_PK     => Cli_PK,
+               Ephemeral_Entropy => Eph_Entropy,
+               Server_Ident_Seed => Our_Ident_Seed,
+               Server_Hello_Out  => Server_Hello,
+               Channel_Out       => Conns (Slot).AEAD_Chan);
+            Zeroize_Bytes_32 (Eph_Entropy);
+            Shift_Rx_Buffer (Slot, 32);
+
+            if Tx_Len + 96 <= Tx_Out'Length then
+               for K in 1 .. 96 loop
+                  Tx_Out (Tx_Len + K) := Server_Hello (K);
+               end loop;
+               Tx_Len := Tx_Len + 96;
+            end if;
+         end;
+      end if;
+
+      --  Phase 2: Decrypt RFC 8439 ChaCha20-Poly1305 AEAD Records -> RESP2 -> Seal
+      while Conns (Slot).Rx_Len > 0 and then Frames_Done < Max_Frames_Per_Poll loop
+         declare
+            Complete    : Boolean;
+            Auth_Failed : Boolean;
+            Consumed    : Natural;
+            Plain_Buf   : Byte_Array (1 .. Max_AEAD_Plain_Len) := (others => 0);
+            Plain_Len   : Natural;
+            P_Stat      : Parse_Status;
+            P_Cons      : Natural;
+            Cmd         : Parsed_Command;
+            Resp        : Encoded_Response;
+            Sealed_Buf  : Byte_Array (1 .. Max_AEAD_Wire_Len) := (others => 0);
+            Sealed_Len  : Natural;
+            Seal_OK     : Boolean;
+         begin
+            AEAD_Open_Next_Record
+              (Channel     => Conns (Slot).AEAD_Chan,
+               Wire_In     => Conns (Slot).Rx_Buf (1 .. Conns (Slot).Rx_Len),
+               Complete    => Complete,
+               Auth_Failed => Auth_Failed,
+               Consumed    => Consumed,
+               Plain_Out   => Plain_Buf,
+               Plain_Len   => Plain_Len);
+
+            if Auth_Failed then
+               --  Immediate cryptographic fail-closed disconnect on MAC tampering!
+               Plain_Buf   := (others => 0);
+               Abort_Close := True;
+               return;
+            end if;
+
+            exit when not Complete;
+
+            Shift_Rx_Buffer (Slot, Consumed);
+
+            Parse_Next_Frame (Plain_Buf (1 .. Plain_Len), P_Stat, P_Cons, Cmd);
+            Plain_Buf := (others => 0);
+
+            if P_Stat /= Parse_OK then
+               Encode_Error ("ERR Encrypted RESP2 syntax error", Resp);
+            else
+               Execute_Routed_On_Owner_Core
+                 (Inst, Conns (Slot).Session, Cmd, Now_Ticks, Plain_Len, Resp);
+               Zeroize_Command (Cmd);
+            end if;
+
+            AEAD_Seal_Record
+              (Channel   => Conns (Slot).AEAD_Chan,
+               Plain     => Resp.Bytes (1 .. Resp.Len),
+               Wire_Out  => Sealed_Buf,
+               Wire_Len  => Sealed_Len,
+               Status_OK => Seal_OK);
+
+            Frames_Done := Frames_Done + 1;
+            if Seal_OK and then Tx_Len + Sealed_Len <= Tx_Out'Length then
+               for K in 1 .. Sealed_Len loop
+                  Tx_Out (Tx_Len + K) := Sealed_Buf (K);
+               end loop;
+               Tx_Len := Tx_Len + Sealed_Len;
+            end if;
+         end;
+      end loop;
+   end Process_AEAD_Encrypted_Stream;
+
+   ---------------------------------------------------------------------------
+   --  Multi-Port TCP Segment Handler (:6379, :6380, :6381)                 --
    ---------------------------------------------------------------------------
    procedure Handle_TCP
      (Inst      : aliased in out NakedKV_Instance;
+      Mgmt      : in out Mgmt_State;
       Src_MAC   : MAC_Address;
       Src_IP    : IPv4_Addr;
       Seg       : Byte_Array;
@@ -343,8 +613,8 @@ package body NakedKV_Bare_Net is
 
       Src_Port : Unsigned_16;
       Dst_Port : Unsigned_16;
+      P_Role   : Port_Role;
       Seq_Num  : Unsigned_32;
-      Ack_Num  : Unsigned_32;
       Hdr_Len  : Natural;
       Flags    : Byte;
       Slot     : Natural := 0;
@@ -356,13 +626,18 @@ package body NakedKV_Bare_Net is
 
       Src_Port := Get_BE16 (Seg, Seg'First);
       Dst_Port := Get_BE16 (Seg, Seg'First + 2);
-      if Dst_Port /= Default_RESP_Port then
+
+      if Dst_Port = Default_RESP_Port then
+         P_Role := Port_Data_Plain;
+      elsif Dst_Port = Default_Mgmt_Port then
+         P_Role := Port_Mgmt_Signed;
+      elsif Dst_Port = Default_TLS_AEAD_Port then
+         P_Role := Port_Data_AEAD;
+      else
          return;
       end if;
 
       Seq_Num := Get_BE32 (Seg, Seg'First + 4);
-      Ack_Num := Get_BE32 (Seg, Seg'First + 8);
-      pragma Unreferenced (Ack_Num);
       Hdr_Len := Natural (Shift_Right (Seg (Seg'First + 12), 4)) * 4;
       Flags   := Seg (Seg'First + 13);
 
@@ -370,9 +645,9 @@ package body NakedKV_Bare_Net is
          return;
       end if;
 
-      --  Locate existing connection
       for I in Conns'Range loop
          if Conns (I).State = TCP_Established
+           and then Conns (I).Local_Port = Dst_Port
            and then Conns (I).Peer_Port = Src_Port
            and then IP_Equal (Conns (I).Peer_IP, Src_IP)
          then
@@ -381,9 +656,11 @@ package body NakedKV_Bare_Net is
          end if;
       end loop;
 
-      --  1. Handle new SYN handshake
+      --  1. SYN Handshake
       if (Flags and TCP_SYN) /= 0 then
-         if Slot = 0 then
+         if Slot /= 0 then
+            Release_Conn_Slot (Inst, Slot);
+         else
             for I in Conns'Range loop
                if Conns (I).State = TCP_Closed then
                   Slot := I;
@@ -392,24 +669,28 @@ package body NakedKV_Bare_Net is
             end loop;
             if Slot = 0 then
                Slot := 1;
+               Release_Conn_Slot (Inst, Slot);
             end if;
          end if;
 
          Conns (Slot) :=
-           (State     => TCP_Established,
-            Peer_MAC  => Src_MAC,
-            Peer_IP   => Src_IP,
-            Peer_Port => Src_Port,
-            Rcv_Nxt   => Seq_Num + 1,
-            Snd_Nxt   => Unsigned_32 (Read_TSC and 16#7FFF_FFFF#),
-            Session   => Unauthenticated_Session,
-            Rx_Buf    => (others => 0),
-            Rx_Len    => 0);
+           (State      => TCP_Established,
+            Role       => P_Role,
+            Local_Port => Dst_Port,
+            Peer_MAC   => Src_MAC,
+            Peer_IP    => Src_IP,
+            Peer_Port  => Src_Port,
+            Rcv_Nxt    => Seq_Num + 1,
+            Snd_Nxt    => Unsigned_32 (Read_TSC and 16#7FFF_FFFF#),
+            Session    => Unauthenticated_Session,
+            AEAD_Chan  => Empty_AEAD_Channel,
+            Rx_Buf     => (others => 0),
+            Rx_Len     => 0);
 
          Send_TCP_Segment
            (Dst_MAC  => Src_MAC,
             Dst_IP   => Src_IP,
-            Src_Port => Default_RESP_Port,
+            Src_Port => Dst_Port,
             Dst_Port => Src_Port,
             Seq_Num  => Conns (Slot).Snd_Nxt,
             Ack_Num  => Conns (Slot).Rcv_Nxt,
@@ -423,28 +704,28 @@ package body NakedKV_Bare_Net is
       if Slot = 0 then
          if (Flags and TCP_RST) = 0 then
             Send_TCP_Segment
-              (Src_MAC, Src_IP, Default_RESP_Port, Src_Port,
+              (Src_MAC, Src_IP, Dst_Port, Src_Port,
                0, Seq_Num + 1, TCP_RST or TCP_ACK, Empty_D, 0);
          end if;
          return;
       end if;
 
       if (Flags and TCP_RST) /= 0 then
-         Conns (Slot) := (others => <>);
+         Release_Conn_Slot (Inst, Slot);
          return;
       end if;
 
-      --  2. Handle TCP Payload Bytes (including fragmented & pipelined RESP2)
+      --  2. Payload Processing
       declare
-         Pay_Len : constant Natural := Seg'Length - Hdr_Len;
-         Tx_Out  : Byte_Array (1 .. 1400) := (others => 0);
-         Tx_Len  : Natural := 0;
+         Pay_Len     : constant Natural := Seg'Length - Hdr_Len;
+         Tx_Out      : Byte_Array (1 .. 1400) := (others => 0);
+         Tx_Len      : Natural := 0;
+         Abort_Close : Boolean := False;
       begin
          if Pay_Len > 0 then
             if Seq_Num /= Conns (Slot).Rcv_Nxt then
-               --  Out-of-order or duplicate segment: re-ACK expected Rcv_Nxt
                Send_TCP_Segment
-                 (Src_MAC, Src_IP, Default_RESP_Port, Src_Port,
+                 (Src_MAC, Src_IP, Dst_Port, Src_Port,
                   Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
                   TCP_ACK, Empty_D, 0);
                return;
@@ -462,107 +743,53 @@ package body NakedKV_Bare_Net is
                Conns (Slot).Rcv_Nxt := Conns (Slot).Rcv_Nxt + Unsigned_32 (Take);
             end;
 
-            --  Drain all complete RESP2 frames buffered on this connection
-            while Conns (Slot).Rx_Len > 0 loop
-               declare
-                  P_Stat   : Parse_Status;
-                  Consumed : Natural;
-                  Cmd      : Parsed_Command;
-                  Resp     : Encoded_Response;
-               begin
-                  Parse_Next_Frame
-                    (Conns (Slot).Rx_Buf (1 .. Conns (Slot).Rx_Len),
-                     P_Stat, Consumed, Cmd);
-                  exit when P_Stat = Parse_Incomplete;
+            case Conns (Slot).Role is
+               when Port_Data_Plain =>
+                  Process_Plain_RESP_Stream (Inst, Slot, Now_Ticks, Tx_Out, Tx_Len);
+               when Port_Mgmt_Signed =>
+                  Process_Signed_Mgmt_Stream (Inst, Mgmt, Slot, Tx_Out, Tx_Len);
+               when Port_Data_AEAD =>
+                  Process_AEAD_Encrypted_Stream
+                    (Inst, Slot, Now_Ticks, Tx_Out, Tx_Len, Abort_Close);
+            end case;
 
-                  if P_Stat /= Parse_OK then
-                     Encode_Error ("ERR Protocol error in RESP2 frame", Resp);
-                     Conns (Slot).Rx_Buf := (others => 0);
-                     Conns (Slot).Rx_Len := 0;
-                  else
-                     --  Check special bare-metal appliance telemetry commands
-                     if Arg_Equals_Upper (Cmd.Args (1), "NAKEDINFO") then
-                        Encode_Simple_String
-                          ("NakedKV-BareMetal-x86_64-SMP-OK", Resp);
-                     elsif Arg_Equals_Upper (Cmd.Args (1), "CORESTATS") then
-                        declare
-                           C0 : constant Unsigned_64 := Core_Tasks_Exec (0);
-                           C1 : constant Unsigned_64 := Core_Tasks_Exec (1);
-                           C2 : constant Unsigned_64 := Core_Tasks_Exec (2);
-                           C3 : constant Unsigned_64 := Core_Tasks_Exec (3);
-                           Active_AP_Ops : constant Unsigned_64 := C1 + C2 + C3;
-                           pragma Unreferenced (C0);
-                        begin
-                           Encode_Integer (Integer_64 (Active_AP_Ops), Resp);
-                        end;
-                     elsif Arg_Equals_Upper (Cmd.Args (1), "QUIT") then
-                        Encode_Simple_String ("OK", Resp);
-                     else
-                        Execute_Routed_On_Owner_Core
-                          (Inst, Conns (Slot).Session, Cmd, Now_Ticks, Consumed, Resp);
-                     end if;
-
-                     Zeroize_Command (Cmd);
-
-                     if Consumed < Conns (Slot).Rx_Len then
-                        declare
-                           Rem_B : constant Natural := Conns (Slot).Rx_Len - Consumed;
-                        begin
-                           for K in 1 .. Rem_B loop
-                              Conns (Slot).Rx_Buf (K) :=
-                                Conns (Slot).Rx_Buf (Consumed + K);
-                           end loop;
-                           for K in Rem_B + 1 .. Conns (Slot).Rx_Len loop
-                              Conns (Slot).Rx_Buf (K) := 0;
-                           end loop;
-                           Conns (Slot).Rx_Len := Rem_B;
-                        end;
-                     else
-                        Conns (Slot).Rx_Buf := (others => 0);
-                        Conns (Slot).Rx_Len := 0;
-                     end if;
-                  end if;
-
-                  if Tx_Len + Resp.Len <= Tx_Out'Length then
-                     for K in 1 .. Resp.Len loop
-                        Tx_Out (Tx_Len + K) := Resp.Bytes (K);
-                     end loop;
-                     Tx_Len := Tx_Len + Resp.Len;
-                  end if;
-               end;
-            end loop;
+            if Abort_Close then
+               Send_TCP_Segment
+                 (Src_MAC, Src_IP, Dst_Port, Src_Port,
+                  Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
+                  TCP_RST or TCP_ACK, Empty_D, 0);
+               Release_Conn_Slot (Inst, Slot);
+               return;
+            end if;
 
             if Tx_Len > 0 then
                Send_TCP_Segment
-                 (Src_MAC, Src_IP, Default_RESP_Port, Src_Port,
+                 (Src_MAC, Src_IP, Dst_Port, Src_Port,
                   Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
                   TCP_ACK or TCP_PSH, Tx_Out (1 .. Tx_Len), Tx_Len);
                Conns (Slot).Snd_Nxt := Conns (Slot).Snd_Nxt + Unsigned_32 (Tx_Len);
             else
                Send_TCP_Segment
-                 (Src_MAC, Src_IP, Default_RESP_Port, Src_Port,
+                 (Src_MAC, Src_IP, Dst_Port, Src_Port,
                   Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
                   TCP_ACK, Empty_D, 0);
             end if;
          end if;
 
-         --  3. Handle graceful FIN disconnect (and zeroize connection buffers!)
          if (Flags and TCP_FIN) /= 0 then
             Conns (Slot).Rcv_Nxt := Conns (Slot).Rcv_Nxt + 1;
             Send_TCP_Segment
-              (Src_MAC, Src_IP, Default_RESP_Port, Src_Port,
+              (Src_MAC, Src_IP, Dst_Port, Src_Port,
                Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
                TCP_FIN or TCP_ACK, Empty_D, 0);
-            Conns (Slot) := (others => <>);
+            Release_Conn_Slot (Inst, Slot);
          end if;
       end;
    end Handle_TCP;
 
-   ---------------------------------------------------------------------------
-   --  Top-Level Ethernet / ARP / IPv4 / ICMP / TCP Poll                    --
-   ---------------------------------------------------------------------------
    procedure Poll_And_Process_Packet
      (Inst      : aliased in out NakedKV_Instance;
+      Mgmt      : in out Mgmt_State;
       Now_Ticks : Tick_Type;
       Did_Work  : out Boolean)
    is
@@ -604,23 +831,20 @@ package body NakedKV_Bare_Net is
                Pay_End   : constant Natural  := 14 + Tot_IP;
                Pay_Len   : constant Natural  := (Pay_End - Pay_Start) + 1;
             begin
-               --  ICMP Echo Request -> Echo Reply
                if Proto = 1 and then Pay_Len >= 8 and then Frame (Pay_Start) = 8 then
                   declare
                      ICMP_Buf : Byte_Array (1 .. Pay_Len) := Frame (Pay_Start .. Pay_End);
                      Csum     : Unsigned_16;
                   begin
-                     ICMP_Buf (1) := 0; --  Echo Reply
+                     ICMP_Buf (1) := 0;
                      Put_BE16 (ICMP_Buf, 3, 0);
                      Csum := Internet_Checksum (ICMP_Buf);
                      Put_BE16 (ICMP_Buf, 3, Csum);
                      Send_IPv4_Packet (Src_M, Src_IP, 1, ICMP_Buf, Pay_Len);
                   end;
-
-               --  TCP Segment -> Port 6379 RESP2 Engine
                elsif Proto = 6 and then Pay_Len >= 20 then
                   Handle_TCP
-                    (Inst, Src_M, Src_IP,
+                    (Inst, Mgmt, Src_M, Src_IP,
                      Frame (Pay_Start .. Pay_End), Now_Ticks);
                end if;
             end;

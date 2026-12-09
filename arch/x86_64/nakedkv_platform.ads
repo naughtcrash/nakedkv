@@ -19,6 +19,8 @@ package NakedKV_Platform is
       Has_APIC           : Boolean     := False;
       Has_TSC            : Boolean     := False;
       Has_RdRand         : Boolean     := False;
+      Has_NX_WX          : Boolean     := False;
+      Boot_Node_ID       : Positive    := 1;
       Entropy_Seed       : Unsigned_64 := 0;
       LAPIC_Phys_Base    : Unsigned_64 := 16#FEE0_0000#;
       CPU_Vendor         : String (1 .. 12) := "UNKNOWN_CPU ";

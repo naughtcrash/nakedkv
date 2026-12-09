@@ -1,9 +1,11 @@
 with Interfaces;         use Interfaces;
 with NakedKV_Types;      use NakedKV_Types;
+with NakedKV_Crypto;     use NakedKV_Crypto;
 with NakedKV_Tenancy;    use NakedKV_Tenancy;
 with NakedKV_Auth;       use NakedKV_Auth;
 with NakedKV_Memory;     use NakedKV_Memory;
 with NakedKV_Sharding;   use NakedKV_Sharding;
+with NakedKV_Placement;  use NakedKV_Placement;
 with NakedKV_RESP;       use NakedKV_RESP;
 with NakedKV_Workers;    use NakedKV_Workers;
 with NakedKV_Mgmt;       use NakedKV_Mgmt;
@@ -12,17 +14,33 @@ with NakedKV_Serial;     use NakedKV_Serial;
 with NakedKV_Platform;   use NakedKV_Platform;
 with NakedKV_PCI;        use NakedKV_PCI;
 with NakedKV_VirtIO_Net; use NakedKV_VirtIO_Net;
+with NakedKV_Watchdog;   use NakedKV_Watchdog;
 with NakedKV_Bare_Net;   use NakedKV_Bare_Net;
 
 package body NakedKV_Kernel is
 
-   --  Statically allocated in bare-metal .bss (Zero heap, zero stack overflow!)
+   --  Statically allocated in bare-metal .bss (Zero heap, NX-protected!)
    Global_Inst       : aliased NakedKV_Instance;
    Global_Mgmt       : Mgmt_State;
    Global_Page_Alloc : Physical_Frame_Allocator;
    Serial_Session    : Session_Context := Unauthenticated_Session;
    Serial_Rx_Buf     : Byte_Array (1 .. 512) := (others => 0);
    Serial_Rx_Len     : Natural := 0;
+
+   --  Default Reference Cloud Provider Ed25519 Root Seed (for M9/M10/M15 Demo;
+   --  only the derived 32-byte Public Key is pinned in Global_Inst.Auth!)
+   Bootstrap_Provider_Seed : constant Bytes_32_Array :=
+     (16#50#, 16#72#, 16#6F#, 16#76#, 16#69#, 16#64#, 16#65#, 16#72#,
+      16#2D#, 16#45#, 16#64#, 16#32#, 16#35#, 16#35#, 16#31#, 16#39#,
+      16#2D#, 16#52#, 16#6F#, 16#6F#, 16#74#, 16#2D#, 16#4B#, 16#65#,
+      16#79#, 16#2D#, 16#32#, 16#30#, 16#32#, 16#36#, 16#21#, 16#01#);
+
+   --  Appliance Ed25519 Server Identity Key Seed for Port :6381 AEAD Handshake
+   Appliance_Identity_Seed : constant Bytes_32_Array :=
+     (16#4E#, 16#61#, 16#6B#, 16#65#, 16#64#, 16#4B#, 16#56#, 16#2D#,
+      16#41#, 16#70#, 16#70#, 16#6C#, 16#69#, 16#61#, 16#6E#, 16#63#,
+      16#65#, 16#2D#, 16#54#, 16#4C#, 16#53#, 16#2D#, 16#49#, 16#64#,
+      16#65#, 16#6E#, 16#74#, 16#2D#, 16#32#, 16#30#, 16#32#, 16#36#);
 
    subtype Bytes_5  is Byte_Array (1 .. 5);
    subtype Bytes_6  is Byte_Array (1 .. 6);
@@ -64,6 +82,13 @@ package body NakedKV_Kernel is
          end if;
       end loop;
    end Print_MAC;
+
+   procedure Print_Hex_Prefix_8 (K : Bytes_32_Array) is
+   begin
+      for I in 1 .. 8 loop
+         Put_Hex_8 (K (I));
+      end loop;
+   end Print_Hex_Prefix_8;
 
    procedure Print_Core_Telemetry (Online : Natural) is
    begin
@@ -120,6 +145,7 @@ package body NakedKV_Kernel is
                   if Arg_Equals_Upper (Cmd.Args (1), "CORESTATS") then
                      Print_Core_Telemetry (Online_Cores);
                   elsif Arg_Equals_Upper (Cmd.Args (1), "POWEROFF") then
+                     Disarm_Hardware_Watchdog;
                      Put_Line ("+OK Shutting down NakedKV bare-metal appliance");
                      QEMU_Debug_Exit (0);
                   else
@@ -162,9 +188,13 @@ package body NakedKV_Kernel is
       NIC_Ready    : Boolean     := False;
       SMP_Verified : Boolean     := False;
       Prov_Sess    : Session_Context;
+      Prov_PK      : Bytes_32_Array;
+      Server_PK    : Bytes_32_Array;
       St           : Op_Status;
       Boot_TSC     : Unsigned_64;
       Active_Cores : Active_Core_Count;
+      My_Node      : Node_ID;
+      Watchdog_Cnt : Unsigned_32 := 0;
    begin
       Init_COM1;
       Boot_TSC := Read_TSC;
@@ -172,16 +202,22 @@ package body NakedKV_Kernel is
       Put_Line ("================================================================");
       Put_Line (" NakedKV -- Formally Verified Bare-Metal In-Memory Database");
       Put_Line (" Tagline : No OS. Just data.");
-      Put_Line (" Version : " & NakedKV_Version_String);
-      Put_Line (" Runtime : NakedKV Zero-Footprint x86_64-elf RTS v1.0 (Ring 0)");
+      Put_Line (" Version : 0.2.0-M0..M15");
+      Put_Line (" Runtime : NakedKV Zero-Footprint x86_64-elf RTS v1.1 (Ring 0)");
       Put_Line ("================================================================");
 
-      --  1. Initialize 64-bit Interrupt Descriptor Table (M2)
       Init_IDT;
-
-      --  2. Hardware Discovery: CPUID, Multiboot2 Memory Map, ACPI MADT (M2)
       Discover_Hardware (HW_Info);
+      Init_Hardware_Watchdog;
 
+      My_Node :=
+        (if HW_Info.Boot_Node_ID in 1 .. Max_Cluster_Nodes
+         then Node_ID (HW_Info.Boot_Node_ID)
+         else 1);
+
+      Put_String ("[BOOT] Cluster Node ID        : ");
+      Put_U64 (Unsigned_64 (My_Node));
+      Put_Line ("");
       Put_Line ("[BOOT] CPU Architecture       : x86-64 (64-bit Long Mode, 4GiB Paging)");
       Put_Line ("[BOOT] CPU Vendor             : " & HW_Info.CPU_Vendor);
       Put_String ("[BOOT] Detected Logical CPUs  : ");
@@ -201,14 +237,26 @@ package body NakedKV_Kernel is
       Put_String ("[BOOT] Local APIC Base        : ");
       Put_Hex_64 (HW_Info.LAPIC_Phys_Base);
       Put_Line ("");
+      if HW_Info.Has_NX_WX then
+         Put_Line ("[SEC ] Hardware Page Security : W^X Enforced (.text RO+X, .rodata RO+NX, .bss RW+NX, Null & Stack Guard Pages Unmapped)");
+      else
+         Put_Line ("[SEC ] Hardware Page Security : CR0.WP + Stack Guard Pages Active");
+      end if;
+      Put_Line ("[SEC ] Hardware Watchdog      : IB700 Armed (Port 0x443)");
 
-      --  3. Initialize Verified Physical Page Frame Allocator (M2 / Section 13)
       Init_Frame_Allocator (Global_Page_Alloc, HW_Info.Usable_RAM_Bytes);
       Put_String ("[MEM ] Verified Page Frames   : ");
       Put_U64 (Unsigned_64 (Global_Page_Alloc.Free_Pages));
       Put_Line (" x 4KiB zeroized frames ready");
 
-      --  4. Enumerate PCI Bus & Initialize VirtIO-Net DMA Driver (M4)
+      Derive_Ed25519_Public_Key (Bootstrap_Provider_Seed, Prov_PK);
+      Derive_Ed25519_Public_Key (Appliance_Identity_Seed, Server_PK);
+      Put_String ("[SEC ] Provider Ed25519 PK    : ");
+      Print_Hex_Prefix_8 (Prov_PK);
+      Put_String ("... Appliance Cert PK: ");
+      Print_Hex_Prefix_8 (Server_PK);
+      Put_Line ("...");
+
       Enumerate_And_Enable_VirtIO_Net (NIC_PCI, PCI_Total, PCI_Net_Cnt);
       Put_String ("[PCI ] Total PCI Devices      : ");
       Put_U64 (Unsigned_64 (PCI_Total));
@@ -219,12 +267,12 @@ package body NakedKV_Kernel is
       if NIC_PCI.Found then
          Init_VirtIO_Net (NIC_PCI.IO_Base, NIC_MAC, NIC_Ready);
          if NIC_Ready then
-            Init_Network_Stack (NIC_MAC, Default_Appliance_IP);
+            Init_Network_Stack (NIC_MAC, Appliance_Identity_Seed, Default_Appliance_IP);
             Put_String ("[NET ] VirtIO-Net DMA Online  : IO=");
             Put_Hex_32 (Unsigned_32 (NIC_PCI.IO_Base));
             Put_String (" MAC=");
             Print_MAC (NIC_MAC);
-            Put_Line (" IPv4=10.0.2.15:6379");
+            Put_Line (" IPv4=10.0.2.15 (:6379 RESP2, :6380 Signed-Mgmt, :6381 AEAD-TLS)");
          else
             Put_Line ("[NET ] WARNING: VirtIO-Net virtqueue initialization failed");
          end if;
@@ -232,7 +280,6 @@ package body NakedKV_Kernel is
          Put_Line ("[NET ] No VirtIO-Net PCI device attached (serial-only mode)");
       end if;
 
-      --  5. Wake Application Processors via Local APIC INIT-SIPI-SIPI (M5)
       Boot_Application_Processors (HW_Info);
       Put_String ("[SMP ] Online Active CPUs     : ");
       Put_U64 (Unsigned_64 (HW_Info.Online_CPUs));
@@ -256,7 +303,6 @@ package body NakedKV_Kernel is
          end if;
       end if;
 
-      --  6. Initialize Verified SPARK Sharded Multi-Tenant Engine (M3, M6, M7)
       Active_Cores :=
         (if HW_Info.Online_CPUs in 1 .. Max_Cores
          then HW_Info.Online_CPUs
@@ -265,9 +311,11 @@ package body NakedKV_Kernel is
       Init_Instance
         (Inst       => Global_Inst,
          Num_Shards => 8,
-         Num_Cores  => Active_Cores);
+         Num_Cores  => Active_Cores,
+         Local_Node => My_Node);
 
       Install_Provider_Credential (Global_Inst.Auth, To_B22 ("baremetal-provider-key"));
+      Install_Provider_Ed25519_Public_Key (Global_Inst.Auth, Prov_PK);
       Authenticate_Provider_Session
         (Global_Inst.Auth, To_B22 ("baremetal-provider-key"), Prov_Sess, St);
 
@@ -283,18 +331,27 @@ package body NakedKV_Kernel is
 
       Put_Line ("[DB  ] Verified SPARK Engine  : 8 Logical Shards across " &
                 "active CPU workers, Tenants 1 & 2 provisioned");
-      Put_Line ("[READY] NakedKV Bare-Metal Appliance Ready (Serial COM1 & TCP :6379)");
+      Put_Line ("[READY] NakedKV Bare-Metal Appliance Ready (Serial COM1 & TCP :6379/:6380/:6381)");
 
-      --  7. Main Non-Preemptive Bare-Metal Appliance Polling Loop (No OS!)
       loop
          declare
             Net_Work : Boolean;
             Now_Ms   : constant Tick_Type := (Read_TSC - Boot_TSC) / 2_000_000;
          begin
             if NIC_Ready then
-               Poll_And_Process_Packet (Global_Inst, Now_Ms, Net_Work);
+               for Drain in 1 .. 4 loop
+                  pragma Unreferenced (Drain);
+                  Poll_And_Process_Packet (Global_Inst, Global_Mgmt, Now_Ms, Net_Work);
+                  exit when not Net_Work;
+               end loop;
             end if;
             Poll_Serial_Console (Boot_TSC, HW_Info.Online_CPUs);
+
+            Watchdog_Cnt := Watchdog_Cnt + 1;
+            if (Watchdog_Cnt and 16#FFFF#) = 0 then
+               Pet_Hardware_Watchdog;
+            end if;
+
             CPU_Pause;
          end;
       end loop;

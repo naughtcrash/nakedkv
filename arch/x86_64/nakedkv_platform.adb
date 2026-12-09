@@ -11,6 +11,8 @@ package body NakedKV_Platform is
      with Import, Convention => C, External_Name => "mb2_boot_info_addr";
    Boot_PML4_Phys_Addr : Unsigned_64
      with Import, Convention => C, External_Name => "boot_pml4_phys_addr";
+   HW_NX_Enabled : Unsigned_32
+     with Import, Convention => C, External_Name => "hw_nx_enabled";
 
    AP_Trampoline_Start : Unsigned_8
      with Import, Convention => C, External_Name => "ap_trampoline_start";
@@ -380,6 +382,7 @@ package body NakedKV_Platform is
       Info.Has_APIC   := (EDX and Shift_Left (1, 9)) /= 0;
       Info.Has_SSE2   := (EDX and Shift_Left (1, 26)) /= 0;
       Info.Has_RdRand := (ECX and Shift_Left (1, 30)) /= 0;
+      Info.Has_NX_WX  := (HW_NX_Enabled /= 0);
 
       declare
          Ok_Rand : Boolean;
@@ -408,8 +411,29 @@ package body NakedKV_Platform is
                begin
                   exit when Tag_Type = 0 or else Tag_Size < 8;
 
+                  --  Tag 1: Boot Command Line (e.g. "node=2")
+                  if Tag_Type = 1 and then Tag_Size >= 14 then
+                     for Pos in 8 .. Unsigned_64 (Tag_Size - 6) loop
+                        if Pos + 6 <= Unsigned_64 (Tag_Size)
+                          and then Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos) = Character'Pos ('n')
+                          and then Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos + 1) = Character'Pos ('o')
+                          and then Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos + 2) = Character'Pos ('d')
+                          and then Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos + 3) = Character'Pos ('e')
+                          and then Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos + 4) = Character'Pos ('=')
+                        then
+                           declare
+                              Ch : constant Unsigned_8 :=
+                                Mem_Read_8 (MB2_Boot_Info_Addr + Tag_Off + Pos + 5);
+                           begin
+                              if Ch >= Character'Pos ('1') and then Ch <= Character'Pos ('8') then
+                                 Info.Boot_Node_ID := Natural (Ch - Character'Pos ('0'));
+                              end if;
+                           end;
+                        end if;
+                     end loop;
+
                   --  Tag 6: Physical Memory Map (e820-style entries)
-                  if Tag_Type = 6 and then Tag_Size >= 16 then
+                  elsif Tag_Type = 6 and then Tag_Size >= 16 then
                      declare
                         Ent_Size : constant Unsigned_32 :=
                           Mem_Read_32 (MB2_Boot_Info_Addr + Tag_Off + 8);

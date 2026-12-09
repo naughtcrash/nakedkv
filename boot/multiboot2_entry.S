@@ -1,6 +1,6 @@
 /*============================================================================
- * NakedKV Bare-Metal x86-64 Multiboot2 Entry, 4GiB Page Tables,
- * IDT Exception/IRQ Stubs, and SMP Application Processor (AP) Trampoline.
+ * NakedKV Bare-Metal x86-64 Multiboot2 Entry, W^X 4KiB + 2MiB Page Tables,
+ * Stack Guard Pages, IDT Exception/IRQ Stubs, and SMP AP Trampoline (M2..M10)
  *============================================================================*/
 
 .set MB2_MAGIC,        0xE85250D6
@@ -8,14 +8,13 @@
 .set MB2_HDR_LEN,      (mb2_header_end - mb2_header_start)
 .set MB2_CHECKSUM,     -(MB2_MAGIC + MB2_ARCH_I386 + MB2_HDR_LEN)
 
-/* AP Trampoline physical relocation address (SIPI vector 0x08 -> 0x8000) */
 .set AP_TRAMP_BASE,    0x8000
-/* Shared BSP -> AP mailbox page just below 0x8000 */
 .set AP_MBOX_CR3,      0x7F00
 .set AP_MBOX_RSP,      0x7F08
 .set AP_MBOX_CORE_ID,  0x7F10
 .set AP_MBOX_READY,    0x7F18
 .set AP_MBOX_ENTRY,    0x7F20
+.set AP_MBOX_EFER,     0x7F28
 
 /*----------------------------------------------------------------------------
  * 1. Multiboot2 Header
@@ -35,7 +34,7 @@ mb2_header_start:
 mb2_header_end:
 
 /*----------------------------------------------------------------------------
- * 2. 32-Bit Protected-Mode Entry from Multiboot2 Bootloader (GRUB2)
+ * 2. 32-Bit Protected-Mode Entry from Multiboot2 Bootloader
  *----------------------------------------------------------------------------*/
 .section .boot.text, "ax"
 .code32
@@ -44,19 +43,34 @@ _start:
     cli
     cld
 
-    /* Save Multiboot2 handoff registers (%eax = magic, %ebx = info phys addr) */
     movl %eax, mb2_boot_magic
     movl $0,   mb2_boot_magic + 4
     movl %ebx, mb2_boot_info_addr
     movl $0,   mb2_boot_info_addr + 4
 
-    /* Set temporary 32-bit bootstrap stack */
     movl $bsp_stack_top, %esp
 
-    /* Zero 6 x 4KiB page-table pages (boot_pml4 .. boot_pd3 = 24576 bytes) */
+    /* Detect Hardware NX (Execute-Disable) Bit via CPUID 0x80000001 EDX[20] */
+    movl $0x80000000, %eax
+    cpuid
+    xorl %esi, %esi                 /* %esi = NX high-dword PTE mask (0 or 0x80000000) */
+    movl $0x00000100, %ebp          /* %ebp = EFER mask: LME (bit 8) */
+    cmpl $0x80000001, %eax
+    jb   .Lno_nx
+    movl $0x80000001, %eax
+    cpuid
+    testl $(1 << 20), %edx
+    jz   .Lno_nx
+    movl $0x80000000, %esi          /* NX bit 63 in high 32-bit half of PTE/PDE */
+    orl  $0x00000800, %ebp          /* EFER.NXE (bit 11) */
+    movl $1, hw_nx_enabled
+.Lno_nx:
+    movl %ebp, ap_efer_mask_cached
+
+    /* Zero 10 x 4KiB page-table pages (boot_pml4..boot_pd3 + boot_pt0..3 = 40960 B) */
     movl $boot_pml4, %edi
     xorl %eax, %eax
-    movl $6144, %ecx
+    movl $10240, %ecx
     rep stosl
 
     /* PML4[0] -> boot_pdpt (Present | RW = 0x03) */
@@ -64,7 +78,7 @@ _start:
     orl  $0x03, %eax
     movl %eax, boot_pml4
 
-    /* PDPT[0..3] -> boot_pd0..3 covering physical 0x0000_0000 .. 0xFFFF_FFFF */
+    /* PDPT[0..3] -> boot_pd0..3 (0 .. 4 GiB) */
     movl $boot_pd0, %eax
     orl  $0x03, %eax
     movl %eax, boot_pdpt + 0
@@ -81,32 +95,123 @@ _start:
     orl  $0x03, %eax
     movl %eax, boot_pdpt + 24
 
-    /* Fill 2048 x 2 MiB Huge-Page PDEs across boot_pd0..3 (4 GiB total):
-     *   0 .. 1791 (0 .. 3.5 GiB): Write-Back RAM (0x83 = P | RW | PS)
-     *   1792 .. 2047 (3.5 .. 4.0 GiB): Uncached MMIO for PCI/IOAPIC/LAPIC
-     *                                  (0x9B = P | RW | PWT | PCD | PS)
-     */
+    /* Fill 2048 x 2 MiB PDEs across boot_pd0..3 with NX enabled on data/MMIO */
     movl $boot_pd0, %edi
-    xorl %ebx, %ebx         /* Low 32 bits of physical address */
-    xorl %edx, %edx         /* High 32 bits of physical address (0 for < 4GiB) */
-    xorl %ecx, %ecx         /* PDE index 0 .. 2047 */
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
 1:
     movl %ebx, %eax
     cmpl $1792, %ecx
     jb   2f
-    orl  $0x9B, %eax        /* MMIO Uncached Huge Page */
+    orl  $0x9B, %eax                /* 3.5..4.0 GiB: Uncached MMIO Huge Page */
     jmp  3f
 2:
-    orl  $0x83, %eax        /* Normal WB RAM Huge Page */
+    orl  $0x83, %eax                /* 0..3.5 GiB: WB RAM Huge Page */
 3:
     movl %eax, (%edi)
-    movl %edx, 4(%edi)
-    addl $0x00200000, %ebx  /* +2 MiB */
-    adcl $0, %edx
+    movl %esi, 4(%edi)              /* Set NX bit 63 on all 2MiB data/MMIO regions! */
+    addl $0x00200000, %ebx
     addl $8, %edi
     incl %ecx
     cmpl $2048, %ecx
     jb   1b
+
+    /* Override PD0[0..3] (first 8 MiB: 0x0000_0000 .. 0x007F_FFFF) with
+     * fine-grained 4 KiB Page Tables (boot_pt0..3) to enforce hardware W^X,
+     * unmapped NULL page (0x0), and unmapped Stack Guard Pages!
+     */
+    movl $boot_pt0, %eax
+    orl  $0x03, %eax
+    movl %eax, boot_pd0 + 0
+    movl $0,   boot_pd0 + 4
+
+    movl $boot_pt1, %eax
+    orl  $0x03, %eax
+    movl %eax, boot_pd0 + 8
+    movl $0,   boot_pd0 + 12
+
+    movl $boot_pt2, %eax
+    orl  $0x03, %eax
+    movl %eax, boot_pd0 + 16
+    movl $0,   boot_pd0 + 20
+
+    movl $boot_pt3, %eax
+    orl  $0x03, %eax
+    movl %eax, boot_pd0 + 24
+    movl $0,   boot_pd0 + 28
+
+    /* Populate 2048 x 4 KiB PTEs in boot_pt0..3 (0 .. 8 MiB) */
+    movl $boot_pt0, %edi
+    xorl %ebx, %ebx                 /* Current physical page address */
+    xorl %ecx, %ecx                 /* Page index 0 .. 2047 */
+.Lpt_loop:
+    /* 1. Page 0 (0x0000_0000): Unmapped NULL guard page! */
+    testl %ebx, %ebx
+    jz   .Lpte_unmapped
+
+    /* 2. Hardware Stack Guard Pages: Unmapped! */
+    cmpl $__bsp_guard_page, %ebx
+    je   .Lpte_unmapped
+    cmpl $__ap_guard_page, %ebx
+    je   .Lpte_unmapped
+
+    /* 3. AP Trampoline Page (0x0000_8000): RW=1, NX=0 during SMP boot */
+    cmpl $0x00008000, %ebx
+    je   .Lpte_rwx_tramp
+
+    /* 4. Kernel Executable Text (__rx_start .. __rx_end): Read-Only + Exec (RW=0, NX=0)! */
+    cmpl $__rx_start, %ebx
+    jb   .Lpte_rw_nx
+    cmpl $__rx_end, %ebx
+    jb   .Lpte_ro_exec
+
+    /* 5. Kernel Read-Only Data (__ro_start .. __ro_end): Read-Only + NX (RW=0, NX=1)! */
+    cmpl $__ro_start, %ebx
+    jb   .Lpte_rw_nx
+    cmpl $__ro_end, %ebx
+    jb   .Lpte_ro_nx
+
+.Lpte_rw_nx:
+    /* Data / BSS / Stacks / Low BIOS RAM: Present | RW=1 | NX=1 */
+    movl %ebx, %eax
+    orl  $0x03, %eax
+    movl %eax, (%edi)
+    movl %esi, 4(%edi)
+    jmp  .Lpte_next
+
+.Lpte_ro_exec:
+    /* Code (.boot + .text): Present | RW=0 | NX=0 (Enforced by CR0.WP=1!) */
+    movl %ebx, %eax
+    orl  $0x01, %eax
+    movl %eax, (%edi)
+    movl $0,   4(%edi)
+    jmp  .Lpte_next
+
+.Lpte_ro_nx:
+    /* Constants (.rodata): Present | RW=0 | NX=1 */
+    movl %ebx, %eax
+    orl  $0x01, %eax
+    movl %eax, (%edi)
+    movl %esi, 4(%edi)
+    jmp  .Lpte_next
+
+.Lpte_rwx_tramp:
+    movl %ebx, %eax
+    orl  $0x03, %eax
+    movl %eax, (%edi)
+    movl $0,   4(%edi)
+    jmp  .Lpte_next
+
+.Lpte_unmapped:
+    movl $0, (%edi)
+    movl $0, 4(%edi)
+
+.Lpte_next:
+    addl $4096, %ebx
+    addl $8, %edi
+    incl %ecx
+    cmpl $2048, %ecx
+    jb   .Lpt_loop
 
     /* Configure CR0 for FPU/SSE: clear EM (bit 2), set MP (bit 1) */
     movl %cr0, %eax
@@ -119,14 +224,14 @@ _start:
     orl  $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl %eax, %cr4
 
-    /* Load CR3 with physical address of boot_pml4 */
+    /* Load CR3 */
     movl $boot_pml4, %eax
     movl %eax, %cr3
 
-    /* Enable Long Mode (LME = bit 8) in IA32_EFER MSR (0xC0000080) */
+    /* Enable IA32_EFER.LME (bit 8) and IA32_EFER.NXE (bit 11 if supported) */
     movl $0xC0000080, %ecx
     rdmsr
-    orl  $(1 << 8), %eax
+    orl  %ebp, %eax
     wrmsr
 
     /* Enable Paging (PG = bit 31) and Ring-0 Write-Protect (WP = bit 16) in CR0 */
@@ -134,12 +239,11 @@ _start:
     orl  $((1 << 31) | (1 << 16)), %eax
     movl %eax, %cr0
 
-    /* Load 64-bit Global Descriptor Table and far-jump into 64-bit Long Mode */
     lgdt gdt64_desc
     ljmp $0x08, $long_mode_entry_64
 
 /*----------------------------------------------------------------------------
- * 3. 64-Bit Long Mode Entry (Bootstrap Processor / Core 0)
+ * 3. 64-Bit Long Mode Entry (BSP / Core 0)
  *----------------------------------------------------------------------------*/
 .code64
 long_mode_entry_64:
@@ -154,11 +258,13 @@ long_mode_entry_64:
     leaq bsp_stack_top(%rip), %rsp
     andq $-16, %rsp
 
-    /* Record PML4 address for SMP AP trampoline mailbox */
     leaq boot_pml4(%rip), %rax
     movq %rax, boot_pml4_phys_addr(%rip)
 
-    /* Elaborate Ada packages via GNAT binder adainit, then enter NakedKV */
+    /* Store EFER mask into AP mailbox slot before AP bring-up */
+    movl ap_efer_mask_cached(%rip), %eax
+    movq %rax, (AP_MBOX_EFER)
+
     call adainit
     call nakedkv_kernel_main
 
@@ -169,7 +275,6 @@ long_mode_entry_64:
 
 /*----------------------------------------------------------------------------
  * 4. SMP Application Processor (AP) Trampoline (16-bit -> 32-bit -> 64-bit)
- *    Copied to physical AP_TRAMP_BASE (0x8000) before SIPI vector 0x08.
  *----------------------------------------------------------------------------*/
 .align 16
 .global ap_trampoline_start
@@ -184,16 +289,13 @@ ap_trampoline_start:
     movw %ax, %es
     movw %ax, %ss
 
-    /* Load trampoline-local GDT using relocated physical address in 0x8000 page */
     lgdt (AP_TRAMP_BASE + (ap_gdt_desc - ap_trampoline_start))
 
-    /* Enter 32-bit Protected Mode (CR0.PE = 1) */
     movl %cr0, %eax
-    orl  $0x00000003, %eax  /* PE | MP */
-    andl $~(1 << 2), %eax   /* Clear EM */
+    orl  $0x00000003, %eax
+    andl $~(1 << 2), %eax
     movl %eax, %cr0
 
-    /* Far jump to 32-bit code inside relocated trampoline */
     .byte 0x66, 0xEA
     .long (AP_TRAMP_BASE + (ap_pm32 - ap_trampoline_start))
     .word 0x08
@@ -205,32 +307,27 @@ ap_pm32:
     movw %ax, %es
     movw %ax, %ss
 
-    /* Enable PAE + SSE in CR4 */
     movl %cr4, %eax
     orl  $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl %eax, %cr4
 
-    /* Load shared kernel PML4 from mailbox AP_MBOX_CR3 (0x7F00) */
+    /* Enable EFER.LME | EFER.NXE BEFORE loading W^X page tables into CR3/PG */
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl  (AP_MBOX_EFER), %eax
+    wrmsr
+
     movl (AP_MBOX_CR3), %eax
     movl %eax, %cr3
 
-    /* Set IA32_EFER.LME (bit 8) */
-    movl $0xC0000080, %ecx
-    rdmsr
-    orl  $(1 << 8), %eax
-    wrmsr
-
-    /* Enable Paging + WP in CR0 */
     movl %cr0, %eax
     orl  $((1 << 31) | (1 << 16)), %eax
     movl %eax, %cr0
 
-    /* Far jump to 64-bit code segment (selector 0x18 in ap_gdt) */
     ljmp $0x18, $(AP_TRAMP_BASE + (ap_lm64 - ap_trampoline_start))
 
 .code64
 ap_lm64:
-    /* Switch to main kernel GDT and data segments */
     movabsq $gdt64_desc, %rax
     lgdt (%rax)
 
@@ -242,18 +339,15 @@ ap_lm64:
     movw %ax, %fs
     movw %ax, %gs
 
-    /* Load dedicated per-core 64-bit stack and logical Core_ID from mailbox */
     movq (AP_MBOX_RSP), %rsp
     andq $-16, %rsp
     movq (AP_MBOX_CORE_ID), %rdi
     movq (AP_MBOX_ENTRY), %rax
 
-    /* Signal BSP that this AP is online in 64-bit Long Mode with its own stack */
     mfence
     movq $1, (AP_MBOX_READY)
     mfence
 
-    /* Enter 64-bit Ada native per-core worker loop: nakedkv_ap_main(Core_ID) */
     call *%rax
 
 1:
@@ -263,10 +357,10 @@ ap_lm64:
 
 .align 8
 ap_gdt:
-    .quad 0x0000000000000000 /* 0x00: Null */
-    .quad 0x00CF9A000000FFFF /* 0x08: 32-bit Code */
-    .quad 0x00CF92000000FFFF /* 0x10: 32-bit Data */
-    .quad 0x00AF9A000000FFFF /* 0x18: 64-bit Code */
+    .quad 0x0000000000000000
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+    .quad 0x00AF9A000000FFFF
 ap_gdt_end:
 
 ap_gdt_desc:
@@ -276,7 +370,7 @@ ap_gdt_desc:
 ap_trampoline_end:
 
 /*----------------------------------------------------------------------------
- * 5. 64-Bit CPU Exception & Spurious Interrupt Handlers for IDT
+ * 5. 64-Bit CPU Exception & Spurious Interrupt Handlers
  *----------------------------------------------------------------------------*/
 .code64
 .global isr_default_exception
@@ -295,14 +389,14 @@ isr_spurious_apic:
     iretq
 
 /*----------------------------------------------------------------------------
- * 6. Kernel 64-Bit GDT
+ * 6. Kernel 64-Bit GDT (.data — Non-Executable NX=1; writable for CPU A-bit)
  *----------------------------------------------------------------------------*/
-.section .rodata
+.section .data
 .align 16
 gdt64:
-    .quad 0x0000000000000000 /* 0x00: Null descriptor */
-    .quad 0x00AF9A000000FFFF /* 0x08: 64-bit Ring-0 Code (L=1, D=0, P=1, DPL=0) */
-    .quad 0x00CF92000000FFFF /* 0x10: 64-bit Ring-0 Data (P=1, RW=1, DPL=0) */
+    .quad 0x0000000000000000
+    .quad 0x00AF9B000000FFFF
+    .quad 0x00CF93000000FFFF
 gdt64_end:
 
 .align 8
@@ -311,7 +405,7 @@ gdt64_desc:
     .quad gdt64
 
 /*----------------------------------------------------------------------------
- * 7. Exported Boot Globals, 4KiB-Aligned Page Tables, and Per-Core Stacks
+ * 7. Exported Boot Globals, Guarded Stacks, and W^X Page Tables
  *----------------------------------------------------------------------------*/
 .section .data
 .align 8
@@ -327,12 +421,31 @@ mb2_boot_info_addr:
 boot_pml4_phys_addr:
     .quad 0
 
-/* 256 KiB Bootstrap Processor Stack (Core 0), placed BEFORE page tables */
+.global hw_nx_enabled
+hw_nx_enabled:
+    .long 0
+
+ap_efer_mask_cached:
+    .long 0x00000100
+
 .section .bss
+/* Unmapped 4 KiB Hardware Guard Page below BSP Stack */
+.align 4096
+.global __bsp_guard_page
+__bsp_guard_page:
+    .skip 4096
+
+/* 256 KiB Bootstrap Processor Stack (Core 0) */
 .align 4096
 bsp_stack_bottom:
     .skip 262144
 bsp_stack_top:
+
+/* Unmapped 4 KiB Hardware Guard Page below AP Stack Arena */
+.align 4096
+.global __ap_guard_page
+__ap_guard_page:
+    .skip 4096
 
 /* 16 x 32 KiB Dedicated Per-Core Application Processor Stacks */
 .align 4096
@@ -340,7 +453,7 @@ bsp_stack_top:
 ap_stacks_base:
     .skip (16 * 32768)
 
-/* 4KiB-Aligned Kernel Page Tables (safe above stacks) */
+/* 10 x 4KiB Kernel Page Tables (PML4 + PDPT + PD0..3 + PT0..3) */
 .align 4096
 boot_pml4:
     .skip 4096
@@ -353,4 +466,12 @@ boot_pd1:
 boot_pd2:
     .skip 4096
 boot_pd3:
+    .skip 4096
+boot_pt0:
+    .skip 4096
+boot_pt1:
+    .skip 4096
+boot_pt2:
+    .skip 4096
+boot_pt3:
     .skip 4096
