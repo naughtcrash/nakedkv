@@ -1,0 +1,26 @@
+project NakedKV_Bench is
+
+   for Source_Dirs use
+     ("../tenancy",
+      "../crypto",
+      "../auth",
+      "../sharding",
+      "../scheduler",
+      "../metrics",
+      "../memory",
+      "../engine",
+      "../protocol",
+      "../workers",
+      "../management",
+      ".");
+
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("host_engine_bench.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022", "-gnatwJ", "-O3", "-gnatp");
+   end Compiler;
+
+end NakedKV_Bench;
