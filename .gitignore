@@ -1,11 +1,14 @@
 # Build & tool artifacts
 **/obj/
+**/obj_nacl/
+**/lib_nacl/
 **/bin/
 boot/build/
 runtime/adalib/
 verification/tla/states/
 verification/tla/*_TTrace_*
 *.o
+*.a
 *.ali
 *.bexch
 *.iso

@@ -1,8 +1,6 @@
 ------------------------------------------------------------------------------
---  NakedKV_Mgmt — Authenticated Cloud Provider Appliance Management Plane  --
---  Implements Sections 21, 22, 23 (SPARK_Mode => On)                       --
---  Separate authorization domain from customer data plane; atomic rollback --
---  on provisioning failure; idempotent versioned administrative actions.   --
+--  NakedKV_Mgmt — Ed25519-Signed Cloud Management, HA & Migration Plane    --
+--  Implements Sections 21, 22, 23, 24 & M9, M10, M13, M14 (SPARK_Mode=>On) --
 ------------------------------------------------------------------------------
 pragma SPARK_Mode (On);
 
@@ -10,21 +8,18 @@ with Interfaces;       use Interfaces;
 with NakedKV_Types;    use NakedKV_Types;
 with NakedKV_Tenancy;  use NakedKV_Tenancy;
 with NakedKV_Auth;     use NakedKV_Auth;
+with NakedKV_RESP;     use NakedKV_RESP;
 with NakedKV_Workers;  use NakedKV_Workers;
 
 package NakedKV_Mgmt is
    pragma Preelaborate;
 
    type Mgmt_State is record
-      Config_Version     : Unsigned_64 := 0;
-      Last_Idempotency   : Unsigned_64 := 0;
+      Config_Version    : Unsigned_64 := 0;
+      Last_Idempotency  : Unsigned_64 := 0;
+      Last_Signed_Nonce : Unsigned_64 := 0;
    end record;
 
-   --  Atomic Tenant Provisioning Workflow (Section 22):
-   --    1. Verify Provider Admin session (Tenant Admins strictly rejected!).
-   --    2. Reserve memory quota & advance monotonic lifecycle epoch.
-   --    3. Install tenant RBAC credentials (RO, RW, Tenant_Admin).
-   --    4. Activate tenant ONLY if all steps succeed; rollback safely otherwise!
    procedure Provision_Tenant_Atomic
      (Inst            : in out NakedKV_Instance;
       Mgmt            : in out Mgmt_State;
@@ -44,6 +39,7 @@ package NakedKV_Mgmt is
                   and then RW_Secret'Length in 1 .. 256
                   and then Adm_Secret'Length in 1 .. 256,
           Post => Instance_Well_Formed (Inst)
+                  and then Mgmt.Last_Signed_Nonce = Mgmt'Old.Last_Signed_Nonce
                   and then (if not Is_Authorized_Provider (Provider_Sess) then
                               Status = Status_Forbidden_Role
                               and then Inst = Inst'Old)
@@ -52,12 +48,6 @@ package NakedKV_Mgmt is
                                  Inst.Tenants.Tenants (Other) =
                                  Inst'Old.Tenants.Tenants (Other)));
 
-   --  Atomic Tenant Deletion Workflow (Sections 18, 19, 21, 23):
-   --    1. Verify Provider Admin authorization.
-   --    2. Transition tenant to Deleting & immediately revoke credentials.
-   --    3. Zeroize and purge every record owned by T across all logical shards.
-   --    4. Finalize state to Deleted, releasing reserved capacity while keeping
-   --       Epoch monotonic so old sessions/requests can never access a future tenant!
    procedure Delete_Tenant_Atomic
      (Inst          : in out NakedKV_Instance;
       Mgmt          : in out Mgmt_State;
@@ -66,6 +56,7 @@ package NakedKV_Mgmt is
       Status        : out Op_Status)
      with Pre  => Instance_Well_Formed (Inst),
           Post => Instance_Well_Formed (Inst)
+                  and then Mgmt.Last_Signed_Nonce = Mgmt'Old.Last_Signed_Nonce
                   and then (if not Is_Authorized_Provider (Provider_Sess) then
                               Status = Status_Forbidden_Role
                               and then Inst = Inst'Old)
@@ -74,12 +65,40 @@ package NakedKV_Mgmt is
                               and then Inst.Tenants.Tenants (T).Charged_Slots = 0
                               and then not Inst.Auth.Tenants (T).Installed
                               and then (for all S in Shard_ID =>
-                                          (for all I in Slot_Index =>
+                                          (for all I in NakedKV_Types.Slot_Index =>
                                              not (Inst.Shards (S).Slots (I).Occupied
                                                   and then Inst.Shards (S).Slots (I).Owner = T))))
                   and then (for all Other in Tenant_ID =>
                               (if Other /= T then
                                  Inst.Tenants.Tenants (Other) =
                                  Inst'Old.Tenants.Tenants (Other)));
+
+   --  M8 Resource Policy Configuration (Weight, Max_Connections, Network Byte Cap)
+   procedure Configure_Tenant_Resource_Limits
+     (Reg            : in out Tenant_Registry;
+      T              : Tenant_ID;
+      New_Weight     : Positive;
+      New_Max_Conns  : Natural;
+      New_Byte_Burst : Natural;
+      Success        : out Boolean)
+     with Pre  => Registry_Well_Formed (Reg),
+          Post => Registry_Well_Formed (Reg)
+                  and then (for all Other in Tenant_ID =>
+                              (if Other /= T then
+                                 Reg.Tenants (Other) = Reg'Old.Tenants (Other)));
+
+   --  M9 / M10 / M13 / M14 Cryptographically Signed Management Frame Processor
+   --  Executed on Dedicated Management Port :6380 (never on customer port :6379!).
+   --  Verifies 64-byte Ed25519 signature + 8-byte monotonic anti-replay nonce.
+   procedure Execute_Signed_Management_Frame
+     (Inst         : in out NakedKV_Instance;
+      Mgmt         : in out Mgmt_State;
+      Signed_Frame : Byte_Array;
+      Resp         : out Encoded_Response)
+     with Pre  => Instance_Well_Formed (Inst)
+                  and then Signed_Frame'Length <= 584,
+          Post => Instance_Well_Formed (Inst)
+                  and then Resp.Len in 1 .. Max_Wire_Resp
+                  and then Mgmt.Last_Signed_Nonce >= Mgmt'Old.Last_Signed_Nonce;
 
 end NakedKV_Mgmt;

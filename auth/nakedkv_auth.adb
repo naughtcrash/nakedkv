@@ -2,26 +2,32 @@ pragma SPARK_Mode (On);
 
 package body NakedKV_Auth is
 
-   function Compute_Secret_Digest
-     (Seed   : Sip_Key;
-      Domain : Opt_Tenant_ID;
-      Secret : Byte_Array) return Unsigned_64
-   is
-      Dom_Seed : constant Sip_Key :=
-        (K0 => Seed.K0 xor (Unsigned_64 (Domain) * 16#517C_C1B7_2722_0A95#),
-         K1 => Seed.K1 xor (Unsigned_64 (Domain) * 16#94D0_49BB_1331_11EB#));
-   begin
-      return SipHash_Bytes (Dom_Seed, Secret);
-   end Compute_Secret_Digest;
-
    procedure Install_Provider_Credential
      (Mgr    : in out Auth_Manager;
       Secret : Byte_Array)
    is
    begin
-      Mgr.Provider_Secret_Hash := Compute_Secret_Digest (Mgr.Auth_Seed, No_Tenant, Secret);
-      Mgr.Provider_Installed   := True;
+      Hash_Credential_SHA256
+        (Mgr.Auth_Salt, No_Tenant, Secret, Mgr.Provider_Secret_Hash);
+      Mgr.Provider_Installed := True;
    end Install_Provider_Credential;
+
+   procedure Install_Provider_Ed25519_Public_Key
+     (Mgr        : in out Auth_Manager;
+      Public_Key : Bytes_32_Array)
+   is
+   begin
+      Mgr.Provider_Ed25519_PK := Public_Key;
+   end Install_Provider_Ed25519_Public_Key;
+
+   procedure Configure_Tenant_Session_TTL
+     (Mgr    : in out Auth_Manager;
+      T      : Tenant_ID;
+      TTL_Ms : Tick_Type)
+   is
+   begin
+      Mgr.Tenants (T).Session_TTL_Ms := TTL_Ms;
+   end Configure_Tenant_Session_TTL;
 
    procedure Install_Or_Rotate_Tenant_Credentials
      (Mgr        : in out Auth_Manager;
@@ -37,10 +43,13 @@ package body NakedKV_Auth is
          return;
       end if;
 
-      Mgr.Tenants (T).Cred_Gen        := Mgr.Tenants (T).Cred_Gen + 1;
-      Mgr.Tenants (T).RO_Secret_Hash  := Compute_Secret_Digest (Mgr.Auth_Seed, T, RO_Secret);
-      Mgr.Tenants (T).RW_Secret_Hash  := Compute_Secret_Digest (Mgr.Auth_Seed, T, RW_Secret);
-      Mgr.Tenants (T).Adm_Secret_Hash := Compute_Secret_Digest (Mgr.Auth_Seed, T, Adm_Secret);
+      Mgr.Tenants (T).Cred_Gen := Mgr.Tenants (T).Cred_Gen + 1;
+      Hash_Credential_SHA256
+        (Mgr.Auth_Salt, T, RO_Secret, Mgr.Tenants (T).RO_Secret_Hash);
+      Hash_Credential_SHA256
+        (Mgr.Auth_Salt, T, RW_Secret, Mgr.Tenants (T).RW_Secret_Hash);
+      Hash_Credential_SHA256
+        (Mgr.Auth_Salt, T, Adm_Secret, Mgr.Tenants (T).Adm_Secret_Hash);
       Mgr.Tenants (T).Failed_Attempts := 0;
       Mgr.Tenants (T).Installed       := True;
       Success := True;
@@ -51,27 +60,29 @@ package body NakedKV_Auth is
       T   : Tenant_ID)
    is
    begin
-      Mgr.Tenants (T).Installed       := False;
-      Mgr.Tenants (T).RO_Secret_Hash  := 0;
-      Mgr.Tenants (T).RW_Secret_Hash  := 0;
-      Mgr.Tenants (T).Adm_Secret_Hash := 0;
+      Mgr.Tenants (T).Installed := False;
+      Zeroize_Bytes_32 (Mgr.Tenants (T).RO_Secret_Hash);
+      Zeroize_Bytes_32 (Mgr.Tenants (T).RW_Secret_Hash);
+      Zeroize_Bytes_32 (Mgr.Tenants (T).Adm_Secret_Hash);
       if Mgr.Tenants (T).Cred_Gen < Cred_Gen_Type'Last then
          Mgr.Tenants (T).Cred_Gen := Mgr.Tenants (T).Cred_Gen + 1;
       end if;
    end Revoke_Tenant_Credentials;
 
    procedure Authenticate_Tenant_Session
-     (Mgr     : in out Auth_Manager;
-      Reg     : Tenant_Registry;
-      T       : Tenant_ID;
-      Secret  : Byte_Array;
-      Session : out Session_Context;
-      Status  : out Op_Status)
+     (Mgr       : in out Auth_Manager;
+      Reg       : Tenant_Registry;
+      T         : Tenant_ID;
+      Secret    : Byte_Array;
+      Session   : out Session_Context;
+      Status    : out Op_Status;
+      Now_Ticks : Tick_Type := 0)
    is
-      Digest   : Unsigned_64;
+      Digest   : Bytes_32_Array;
       Match_RO : Boolean;
       Match_RW : Boolean;
       Match_Ad : Boolean;
+      Exp_Tick : Tick_Type := No_Expiration;
    begin
       Session := Unauthenticated_Session;
 
@@ -90,10 +101,22 @@ package body NakedKV_Auth is
          return;
       end if;
 
-      Digest   := Compute_Secret_Digest (Mgr.Auth_Seed, T, Secret);
-      Match_RO := Constant_Time_Eq_U64 (Digest, Mgr.Tenants (T).RO_Secret_Hash);
-      Match_RW := Constant_Time_Eq_U64 (Digest, Mgr.Tenants (T).RW_Secret_Hash);
-      Match_Ad := Constant_Time_Eq_U64 (Digest, Mgr.Tenants (T).Adm_Secret_Hash);
+      Hash_Credential_SHA256 (Mgr.Auth_Salt, T, Secret, Digest);
+      Match_RO := Constant_Time_Eq_32 (Digest, Mgr.Tenants (T).RO_Secret_Hash);
+      Match_RW := Constant_Time_Eq_32 (Digest, Mgr.Tenants (T).RW_Secret_Hash);
+      Match_Ad := Constant_Time_Eq_32 (Digest, Mgr.Tenants (T).Adm_Secret_Hash);
+      Zeroize_Bytes_32 (Digest);
+
+      if Mgr.Tenants (T).Session_TTL_Ms /= No_Expiration then
+         if Tick_Type'Last - Now_Ticks < Mgr.Tenants (T).Session_TTL_Ms then
+            Exp_Tick := Tick_Type'Last;
+         else
+            Exp_Tick := Now_Ticks + Mgr.Tenants (T).Session_TTL_Ms;
+         end if;
+         if Exp_Tick = No_Expiration then
+            Exp_Tick := 1;
+         end if;
+      end if;
 
       if Match_Ad then
          Mgr.Tenants (T).Failed_Attempts := 0;
@@ -102,7 +125,8 @@ package body NakedKV_Auth is
             Tenant        => T,
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
-            Role          => Role_Tenant_Admin);
+            Role          => Role_Tenant_Admin,
+            Expires_At    => Exp_Tick);
          Status := Status_OK;
       elsif Match_RW then
          Mgr.Tenants (T).Failed_Attempts := 0;
@@ -111,7 +135,8 @@ package body NakedKV_Auth is
             Tenant        => T,
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
-            Role          => Role_Read_Write);
+            Role          => Role_Read_Write,
+            Expires_At    => Exp_Tick);
          Status := Status_OK;
       elsif Match_RO then
          Mgr.Tenants (T).Failed_Attempts := 0;
@@ -120,7 +145,8 @@ package body NakedKV_Auth is
             Tenant        => T,
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
-            Role          => Role_Read_Only);
+            Role          => Role_Read_Only,
+            Expires_At    => Exp_Tick);
          Status := Status_OK;
       else
          if Mgr.Tenants (T).Failed_Attempts < Natural'Last then
@@ -136,7 +162,8 @@ package body NakedKV_Auth is
       Session : out Session_Context;
       Status  : out Op_Status)
    is
-      Digest : Unsigned_64;
+      Digest : Bytes_32_Array;
+      Match  : Boolean;
    begin
       Session := Unauthenticated_Session;
       if not Mgr.Provider_Installed then
@@ -144,14 +171,18 @@ package body NakedKV_Auth is
          return;
       end if;
 
-      Digest := Compute_Secret_Digest (Mgr.Auth_Seed, No_Tenant, Secret);
-      if Constant_Time_Eq_U64 (Digest, Mgr.Provider_Secret_Hash) then
+      Hash_Credential_SHA256 (Mgr.Auth_Salt, No_Tenant, Secret, Digest);
+      Match := Constant_Time_Eq_32 (Digest, Mgr.Provider_Secret_Hash);
+      Zeroize_Bytes_32 (Digest);
+
+      if Match then
          Session :=
            (Authenticated => True,
             Tenant        => No_Tenant,
             Epoch         => 0,
             Cred_Gen      => 0,
-            Role          => Role_Provider_Admin);
+            Role          => Role_Provider_Admin,
+            Expires_At    => No_Expiration);
          Status := Status_OK;
       else
          Status := Status_Unauthenticated;
@@ -163,7 +194,8 @@ package body NakedKV_Auth is
       Reg         : Tenant_Registry;
       Session     : Session_Context;
       Needs_Write : Boolean;
-      Needs_Admin : Boolean := False) return Op_Status
+      Needs_Admin : Boolean   := False;
+      Now_Ticks   : Tick_Type := 0) return Op_Status
    is
    begin
       if not Session.Authenticated or else Session.Tenant not in Tenant_ID then
@@ -172,6 +204,12 @@ package body NakedKV_Auth is
 
       if Session.Role not in Customer_Data_Role then
          return Status_Forbidden_Role;
+      end if;
+
+      if Session.Expires_At /= No_Expiration
+        and then Now_Ticks >= Session.Expires_At
+      then
+         return Status_Unauthenticated;
       end if;
 
       declare

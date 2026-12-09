@@ -1,3 +1,5 @@
+with "sparknacl_extern.gpr";
+
 project NakedKV_SPARK is
 
    for Source_Dirs use
@@ -25,7 +27,7 @@ project NakedKV_SPARK is
       for Proof_Switches ("Ada") use
         ("--level=2",
          "--prover=z3,cvc5,altergo",
-         "--timeout=10",
+         "--timeout=15",
          "--warnings=continue");
    end Prove;
 

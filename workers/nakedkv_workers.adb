@@ -1,7 +1,5 @@
 pragma SPARK_Mode (On);
 
-with NakedKV_Scheduler; use NakedKV_Scheduler;
-
 package body NakedKV_Workers is
 
    procedure Enqueue_Request
@@ -54,12 +52,16 @@ package body NakedKV_Workers is
    procedure Init_Instance
      (Inst       : in out NakedKV_Instance;
       Num_Shards : Active_Shard_Count := 4;
-      Num_Cores  : Active_Core_Count  := 4)
+      Num_Cores  : Active_Core_Count  := 4;
+      Local_Node : Node_ID            := 1)
    is
    begin
       Init_Registry (Inst.Tenants);
-      Inst.Auth    := (others => <>);
+      Inst.Auth := (others => <>);
       Init_Static_Routing (Inst.Routing, Num_Shards, Num_Cores);
+      Init_Cluster_Placement (Inst.Placement, Local_Node);
+      Init_DRR (Inst.DRR);
+      Inst.Repl    := (others => <>);
       Inst.Metrics := (others => <>);
 
       for C in Core_ID loop
@@ -191,16 +193,33 @@ package body NakedKV_Workers is
                return;
             end if;
 
+            if Session.Authenticated and then Session.Tenant in Tenant_ID then
+               Close_Connection (Inst.Tenants, Session.Tenant);
+               Session := Unauthenticated_Session;
+            end if;
+
             Authenticate_Tenant_Session
-              (Mgr     => Inst.Auth,
-               Reg     => Inst.Tenants,
-               T       => TID,
-               Secret  => Cmd.Args (3).Bytes (1 .. Cmd.Args (3).Len),
-               Session => Session,
-               Status  => St);
+              (Mgr       => Inst.Auth,
+               Reg       => Inst.Tenants,
+               T         => TID,
+               Secret    => Cmd.Args (3).Bytes (1 .. Cmd.Args (3).Len),
+               Session   => Session,
+               Status    => St,
+               Now_Ticks => Now_Ticks);
 
             if St = Status_OK then
-               Encode_Simple_String ("OK", Resp);
+               declare
+                  Conn_OK : Boolean;
+               begin
+                  Try_Open_Connection (Inst.Tenants, TID, Conn_OK);
+                  if Conn_OK then
+                     Encode_Simple_String ("OK", Resp);
+                  else
+                     Session := Unauthenticated_Session;
+                     Record_Rejection (Inst.Metrics, TID, True);
+                     Encode_Error ("ERR max number of tenant connections reached", Resp);
+                  end if;
+               end;
             elsif St = Status_Rate_Limited then
                Encode_Error ("ERR too many failed authentication attempts", Resp);
             else
@@ -258,7 +277,8 @@ package body NakedKV_Workers is
               Reg         => Inst.Tenants,
               Session     => Session,
               Needs_Write => Needs_Write,
-              Needs_Admin => Is_Admin_Cmd);
+              Needs_Admin => Is_Admin_Cmd,
+              Now_Ticks   => Now_Ticks);
       begin
          if Auth_Stat /= Status_OK then
             if Session.Tenant in Tenant_ID then
@@ -267,16 +287,30 @@ package body NakedKV_Workers is
             Encode_Status_Error (Auth_Stat, Resp);
             return;
          end if;
+
+         --  M13 HA Split-Brain & Replica Fencing Gate
+         if Needs_Write and then not Can_Accept_Client_Write (Inst.Repl) then
+            Encode_Error
+              ("READONLY You can't write against a read only replica or fenced primary",
+               Resp);
+            return;
+         end if;
       end;
 
       --  Authorized Tenant_ID is now proven active & bound to Session.Tenant!
       declare
          T       : constant Tenant_ID := Session.Tenant;
+         Is_Read_Op : constant Boolean :=
+           Arg_Equals_Upper (Verb, "GET")
+           or else Arg_Equals_Upper (Verb, "EXISTS")
+           or else Arg_Equals_Upper (Verb, "TTL")
+           or else Arg_Equals_Upper (Verb, "PTTL")
+           or else Arg_Equals_Upper (Verb, "DBSIZE");
          Cost    : constant Work_Unit_Cost :=
            Estimate_Work_Cost (Base_Units => 10, Payload_Len => Wire_Bytes);
          Allowed : Boolean;
       begin
-         Try_Admit_Work (Inst.Tenants, T, Cost, Allowed);
+         Try_Admit_Work_And_Network (Inst.Tenants, T, Cost, Wire_Bytes, Allowed);
          if not Allowed then
             Record_Rejection (Inst.Metrics, T, True);
             Encode_Status_Error (Status_Rate_Limited, Resp);
@@ -318,6 +352,8 @@ package body NakedKV_Workers is
                   pragma Loop_Invariant (Instance_Well_Formed (Inst));
                   Purge_Tenant_Shard (Inst.Shards (S), Inst.Tenants, T, Purged);
                end loop;
+               Append_Primary_Log
+                 (Inst.Repl, T, ROp_Flush_Tenant, Zero_Key_Record, Empty_Value, No_Expiration);
                Encode_Simple_String ("OK", Resp);
                Record_Write
                  (Inst.Metrics, T, 0, Inst.Tenants.Tenants (T).Charged_Slots,
@@ -343,6 +379,26 @@ package body NakedKV_Workers is
                Encode_Error ("ERR key length must be between 1 and 64 bytes", Resp);
                return;
             end if;
+
+            --  M14 Cross-Node Placement & Live Migration Check
+            declare
+               P_Dec       : Placement_Decision;
+               Target_Node : Node_ID;
+            begin
+               Check_Node_Ownership (Inst.Placement, T, Key, P_Dec, Target_Node);
+               if P_Dec = Route_Moved_Remote then
+                  declare
+                     N_Char : constant Character :=
+                       Character'Val (Character'Pos ('0') + Natural (Target_Node));
+                  begin
+                     Encode_Error ("MOVED " & N_Char, Resp);
+                     return;
+                  end;
+               elsif P_Dec = Route_Frozen_Migrating and then not Is_Read_Op then
+                  Encode_Error ("TRYAGAIN Tenant migrating to peer node", Resp);
+                  return;
+               end if;
+            end;
 
             Shd     := Resolve_Logical_Shard (Inst.Routing, T, Key);
             Owner_C := Resolve_Owner_Core (Inst.Routing, Shd);
@@ -418,6 +474,8 @@ package body NakedKV_Workers is
                      Status    => St,
                      Did_Evict => Did_Evict);
                   if St = Status_OK then
+                     Append_Primary_Log
+                       (Inst.Repl, T, ROp_Set, Key, Val, Exp_Ticks);
                      Encode_Simple_String ("OK", Resp);
                      Record_Write
                        (Inst.Metrics, T, Owner_C,
@@ -443,6 +501,10 @@ package body NakedKV_Workers is
                   Engine_Set_NX
                     (Inst.Shards (Shd), Inst.Tenants, T, Key, Val, Now_Ticks, Inserted, St);
                   if St = Status_OK then
+                     if Inserted then
+                        Append_Primary_Log
+                          (Inst.Repl, T, ROp_Set, Key, Val, No_Expiration);
+                     end if;
                      Encode_Integer ((if Inserted then 1 else 0), Resp);
                      Record_Write
                        (Inst.Metrics, T, Owner_C,
@@ -463,6 +525,10 @@ package body NakedKV_Workers is
                   Removed : Boolean;
                begin
                   Engine_Del (Inst.Shards (Shd), Inst.Tenants, T, Key, Removed);
+                  if Removed then
+                     Append_Primary_Log
+                       (Inst.Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
+                  end if;
                   Encode_Integer ((if Removed then 1 else 0), Resp);
                   Record_Write
                     (Inst.Metrics, T, Owner_C,
@@ -481,6 +547,8 @@ package body NakedKV_Workers is
                begin
                   Engine_Get_Del (Inst.Shards (Shd), Inst.Tenants, T, Key, Now_Ticks, Found, Val);
                   if Found then
+                     Append_Primary_Log
+                       (Inst.Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
                      Encode_Bulk_Value (Val, Resp);
                   else
                      Encode_Null_Bulk (Resp);
@@ -557,6 +625,13 @@ package body NakedKV_Workers is
                     (Inst.Shards (Shd), Inst.Tenants, T, Key, Delta_Val,
                      Now_Ticks, New_Val, St);
                   if St = Status_OK then
+                     declare
+                        Fmt_V : Value_Type;
+                     begin
+                        Format_Int64 (New_Val, Fmt_V);
+                        Append_Primary_Log
+                          (Inst.Repl, T, ROp_Set, Key, Fmt_V, No_Expiration);
+                     end;
                      Encode_Integer (New_Val, Resp);
                      Record_Write
                        (Inst.Metrics, T, Owner_C,

@@ -4,14 +4,17 @@
 ------------------------------------------------------------------------------
 pragma SPARK_Mode (On);
 
-with Interfaces;        use Interfaces;
-with NakedKV_Types;     use NakedKV_Types;
-with NakedKV_Tenancy;   use NakedKV_Tenancy;
-with NakedKV_Auth;      use NakedKV_Auth;
-with NakedKV_Sharding;  use NakedKV_Sharding;
-with NakedKV_Metrics;   use NakedKV_Metrics;
-with NakedKV_Engine;    use NakedKV_Engine;
-with NakedKV_RESP;      use NakedKV_RESP;
+with Interfaces;          use Interfaces;
+with NakedKV_Types;       use NakedKV_Types;
+with NakedKV_Tenancy;     use NakedKV_Tenancy;
+with NakedKV_Auth;        use NakedKV_Auth;
+with NakedKV_Sharding;    use NakedKV_Sharding;
+with NakedKV_Placement;   use NakedKV_Placement;
+with NakedKV_Scheduler;   use NakedKV_Scheduler;
+with NakedKV_Replication; use NakedKV_Replication;
+with NakedKV_Metrics;     use NakedKV_Metrics;
+with NakedKV_Engine;      use NakedKV_Engine;
+with NakedKV_RESP;        use NakedKV_RESP;
 
 package NakedKV_Workers is
    pragma Preelaborate;
@@ -105,23 +108,28 @@ package NakedKV_Workers is
    type Worker_Queue_Array is array (Core_ID) of Bounded_Request_Queue;
 
    type NakedKV_Instance is record
-      Tenants : Tenant_Registry;
-      Auth    : Auth_Manager;
-      Routing : Routing_Config;
-      Metrics : Metrics_Ledger;
-      Shards  : Shard_Store_Array;
-      Queues  : Worker_Queue_Array;
+      Tenants   : Tenant_Registry;
+      Auth      : Auth_Manager;
+      Routing   : Routing_Config;
+      Placement : Cluster_Placement;
+      DRR       : DRR_Scheduler;
+      Repl      : Replication_Controller;
+      Metrics   : Metrics_Ledger;
+      Shards    : Shard_Store_Array;
+      Queues    : Worker_Queue_Array;
    end record;
 
    function Instance_Well_Formed (Inst : NakedKV_Instance) return Boolean is
      (Registry_Well_Formed (Inst.Tenants)
       and then Config_Well_Formed (Inst.Routing)
+      and then DRR_Well_Formed (Inst.DRR)
       and then (for all S in Shard_ID => Store_Well_Formed (Inst.Shards (S))));
 
    procedure Init_Instance
      (Inst       : in out NakedKV_Instance;
       Num_Shards : Active_Shard_Count := 4;
-      Num_Cores  : Active_Core_Count  := 4)
+      Num_Cores  : Active_Core_Count  := 4;
+      Local_Node : Node_ID            := 1)
      with Post => Instance_Well_Formed (Inst);
 
    --  Execute a parsed RESP2 command under the connection's Session_Context,

@@ -87,8 +87,11 @@ package body NakedKV_Tenancy is
       Reg.Tenants (T).Active_Connections := 0;
       Reg.Tenants (T).Rate_Burst_Cap     := 10_000;
       Reg.Tenants (T).Rate_Limit_Tokens  := 10_000;
+      Reg.Tenants (T).Net_Byte_Burst_Cap := 1_048_576;
+      Reg.Tenants (T).Net_Byte_Tokens    := 1_048_576;
       Reg.Tenants (T).CPU_Work_Budget    := 10_000_000;
       Reg.Tenants (T).CPU_Work_Consumed  := 0;
+      Reg.Tenants (T).Weight             := 10;
 
       Lemma_Single_Quota_Change (Old_Tenants, Reg.Tenants, T);
       Reg.Reserved_Total := Reg.Reserved_Total + Quota_Slots;
@@ -276,5 +279,36 @@ package body NakedKV_Tenancy is
       Reg.Tenants (T).Charged_Slots := Reg.Tenants (T).Charged_Slots - 1;
       Lemma_Single_Quota_Change (Old_Tenants, Reg.Tenants, T);
    end Release_Charged_Slot;
+
+   procedure Try_Open_Connection
+     (Reg     : in out Tenant_Registry;
+      T       : Tenant_ID;
+      Allowed : out Boolean)
+   is
+      Old_Tenants : constant Tenant_Array := Reg.Tenants with Ghost;
+   begin
+      if Reg.Tenants (T).State /= State_Active
+        or else Reg.Tenants (T).Active_Connections >= Reg.Tenants (T).Max_Connections
+      then
+         Allowed := False;
+         return;
+      end if;
+
+      Reg.Tenants (T).Active_Connections := Reg.Tenants (T).Active_Connections + 1;
+      Lemma_Quotas_Unchanged (Old_Tenants, Reg.Tenants);
+      Allowed := True;
+   end Try_Open_Connection;
+
+   procedure Close_Connection
+     (Reg : in out Tenant_Registry;
+      T   : Tenant_ID)
+   is
+      Old_Tenants : constant Tenant_Array := Reg.Tenants with Ghost;
+   begin
+      if Reg.Tenants (T).Active_Connections > 0 then
+         Reg.Tenants (T).Active_Connections := Reg.Tenants (T).Active_Connections - 1;
+      end if;
+      Lemma_Quotas_Unchanged (Old_Tenants, Reg.Tenants);
+   end Close_Connection;
 
 end NakedKV_Tenancy;
