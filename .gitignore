@@ -1,0 +1,13 @@
+# Build & tool artifacts
+**/obj/
+**/bin/
+boot/build/
+runtime/adalib/
+verification/tla/states/
+verification/tla/*_TTrace_*
+*.o
+*.ali
+*.bexch
+*.iso
+*.elf
+.DS_Store
