@@ -52,3 +52,42 @@ Per Section 35 (*Research and documentation principles*), every architectural mi
 
 1. **Observation:** On macOS 27.2.1 (`Darwin 27.2.0`), `gnat_native` 14.2.1 passed `-mmacosx-version-min=18.0` to Apple `clang -cc1as`, which rejected version `18.0` (macOS numbering jumped from 15 to 26/27).
 2. **Reproducible Fix:** Exporting `MACOSX_DEPLOYMENT_TARGET=15.0` in all host build and CI scripts (`tools/ci_verify_all.sh`) resolves host assembly cleanly with zero compiler warnings.
+
+---
+
+## Entry 006 — Complementarity of Proof and Testing: Multi-Pop DRR Fairness Bug (2026-12-10)
+
+1. **Problem:** Implement and verify Shreedhar-Varghese Weighted Deficit Round-Robin (`NakedKV_Scheduler.Schedule_Next_DRR`) for Milestone M8.
+2. **Observation (Empirical Test Catching Specification Blind Spot):**
+   - `Schedule_Next_DRR` passed 100% of `gnatprove` VCs proving absence of overflow, work conservation (`Selected_T` had `Pending >= 1`), and zero idle deficit accumulation (`Pending = 0 => Deficit = 0`).
+   - However, our quantitative fairness unit test (`Weight = 3` vs `Weight = 1` with `Req_Cost = 100 <= Quantum_min = 100`) failed on the first run (`20:20` instead of `30:10`), because advancing `Cursor := Next_Tenant (Cur)` after popping a single small request while `Deficits (Cur) >= Req_Cost` caused `T1`'s unused deficit to accumulate without draining multiple requests per round.
+3. **Fix & Re-Verification:** Added `Active_Turn : Boolean` to `DRR_Scheduler` so a tenant with remaining `Deficit >= Req_Cost` drains its quantum before `Cursor` advances and without receiving duplicate quantum additions. Both `gnatprove` (`0` unproved VCs) and the `3:1` quantitative fairness test (`30` vs `10` across 40 rounds) passed immediately—directly confirming Section 31 (*"Formal verification and empirical testing are complementary requirements"*).
+
+---
+
+## Entry 007 — Bare-Metal Hardware `CR0.WP=1` GDT Trap & `RDRAND` CPUID Guard (2026-12-10)
+
+1. **Problem:** Enforce hardware `W^X` 4 KiB page protections (`IA32_EFER.NXE=1`, `CR0.WP=1`) and ephemeral X25519 handshake entropy in bare-metal Long Mode (`M10`).
+2. **Findings During Bare-Metal QEMU Bring-Up:**
+   - **Finding A (`CR0.WP=1` vs `.rodata` GDT):** Placing `gdt64` in `.rodata` (`RW=0, NX=1`) with descriptor Accessed bit `A=0` (`0x9A`/`0x92`) caused an immediate Ring-0 Write-Protection Page Fault (`#PF`, `e=0x0003`, `CR2=0x11b014`) on `movw $0x10, %ds`, because x86-64 CPU microcode writes `A=1` back to the GDT descriptor in memory! Moving `gdt64` to `.data` (`RW=1, NX=1` — still non-executable) and pre-setting `A=1` (`0x9B`/`0x93`) resolved the fault while keeping `.text` strictly `RO+X` and `.rodata` strictly `RO+NX`.
+   - **Finding B (`RDRAND` CPUID Check):** Calling `rdrand` on `-cpu qemu64` without `+rdrand` triggered `#UD` when `Generate_Ephemeral_Entropy` assumed `RDRAND` support. Guarding `Generate_Ephemeral_Entropy` with dynamic `CPUID.01H:ECX[30]` inspection (`Has_RR`) and enabling `-cpu qemu64,+rdrand` verified clean execution across both configurations.
+
+---
+
+## Entry 008 — TLA+ & Two-Node Bare-Metal Cluster Validation of HA Failover & Live Migration (2026-12-10)
+
+1. **Hypothesis:** Monotonic fencing tokens (`Min_Fencing_Token`) and leadership epochs prevent split-brain writes and committed-write loss across asynchronous/semi-synchronous failover (`M13`), and zero-read-downtime freeze (`TMig_Frozen_Exporting`) enables zero-data-loss live tenant migration (`M14`).
+2. **Verification & Execution:**
+   - `verification/tla/ReplicationFailover.tla` passed exhaustive TLC verification (`5,509` generated / `3,581` distinct states, `0` errors) for `NoSplitBrainInvariant`, `NoLostCommittedWritesInvariant`, and `ReplicaConvergenceInvariant`.
+   - `control-plane/nakedkv_cloud_pilot.py` booted **two simultaneous 4-core W^X bare-metal appliances** (`nakedkv.iso` Node 1 & `nakedkv_node2.iso` Node 2), validating Ed25519-signed provisioning (`:6380`), `ChaCha20-Poly1305` AEAD customer sessions (`:6381`), `PULLREPL -> APPLYREPL` log shipping, deposed primary fencing (`-READONLY`), cross-node `-MOVED` sharding, live 3-key tenant migration (`MIGFREEZE -> EXPORTSLOT -> IMPORTKEY -> MIGCOMPLETE`), and cold-reboot JSON state reconciliation.
+
+---
+
+## Entry 009 — Milestone M12 Controlled `E0` (Redis 8.10.2) vs `E2` (NakedKV SPARK Engine) Benchmark (2026-12-10)
+
+1. **Question (Section 28):** Does a formally verified, zero-heap SPARK storage and protocol engine (`E2`) impose a performance penalty relative to C-based `redis-server` (`E0`) when both run over identical OS TCP loopback sockets, and how large is the OS socket/context-switch tax?
+2. **Controlled Experiment (`benchmarks/run_e0_vs_e2_benchmark.py`, `k = 5` trials, volatile mode, authenticated sessions, `TCP_NODELAY=1`):**
+   - **Unpipelined `SET` (`32B, P=1`):** `E2` NakedKV = **`35,034 +/- 644` ops/s** (`p50 = 27.00 us`, `p99 = 39.08 us`) vs `E0` Redis = **`31,544 +/- 916` ops/s** (`p50 = 30.00 us`, `p99 = 50.21 us`).
+   - **Pipelined 80/20 `GET+SET` (`32B, P=16`):** `E2` NakedKV = **`412,634 +/- 22,353` ops/s** (`p50 = 2.30 us/op`) vs `E0` Redis = **`333,198 +/- 3,762` ops/s** (`p50 = 2.89 us/op`).
+   - **Memory Footprint:** `E2` NakedKV RSS = **`2,688 KiB`** vs `E0` Redis RSS = **`7,696 KiB`** (`2.86x` smaller RSS; bare-metal `nakedkv.elf` = **`150 KiB`**).
+   - **OS Syscall Tax Quantification:** Direct in-process calls to `Execute_Command` (`host_engine_bench`) achieved **`1,847,063` ops/s** (`p99 <= 1,000 ns`), showing that ~98% of single-request `P=1` host latency (`~28 us` vs `~0.54 us`) is spent in POSIX socket syscalls and kernel loopback scheduling rather than SPARK database logic. Full results recorded in `experiments/E0_vs_E2_TCP_Benchmark_Results.md`.
