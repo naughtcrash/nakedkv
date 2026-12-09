@@ -1,0 +1,97 @@
+{
+  "config_version": 8,
+  "cluster_nodes": [
+    {
+      "node_id": 1,
+      "mgmt_endpoint": "127.0.0.1:26380",
+      "aead_endpoint": "127.0.0.1:26381"
+    },
+    {
+      "node_id": 2,
+      "mgmt_endpoint": "127.0.0.1:27380",
+      "aead_endpoint": "127.0.0.1:27381"
+    }
+  ],
+  "tenants": {
+    "3": {
+      "customer": "AcmeFinTech",
+      "profile": "highly_available_cache",
+      "quota": 32,
+      "nodes": [
+        1,
+        2
+      ],
+      "creds": [
+        "acme_ro",
+        "acme_rw",
+        "acme_adm"
+      ],
+      "weight": 10
+    },
+    "4": {
+      "customer": "BioGenomics",
+      "profile": "migratable_performance_cache",
+      "quota": 48,
+      "nodes": [
+        2
+      ],
+      "creds": [
+        "bio_ro_v2",
+        "bio_rw_v2",
+        "bio_adm_v2"
+      ],
+      "weight": 5
+    },
+    "5": {
+      "customer": "CloudScaleAI",
+      "profile": "distributed_cache",
+      "quota": 64,
+      "nodes": [
+        1,
+        2
+      ],
+      "partitions": [
+        1,
+        2,
+        1,
+        2
+      ],
+      "creds": [
+        "ai_ro",
+        "ai_rw",
+        "ai_adm"
+      ],
+      "weight": 8
+    }
+  },
+  "audit_events": [
+    {
+      "version": 2,
+      "event": "Provisioned Tenant 3 (AcmeFinTech) on Nodes 1 & 2"
+    },
+    {
+      "version": 3,
+      "event": "Provisioned Tenant 4 (BioGenomics) on Node 1"
+    },
+    {
+      "version": 4,
+      "event": "Provisioned Tenant 5 (CloudScaleAI) striped [1,2,1,2]"
+    },
+    {
+      "version": 5,
+      "event": "Rotated credentials & resized Tenant 4 (BioGenomics) to 48 slots"
+    },
+    {
+      "version": 6,
+      "event": "M13 Failover: Fenced Node 1 (token=2), Promoted Node 2 to PRIMARY (epoch=2, token=2)"
+    },
+    {
+      "version": 7,
+      "event": "M14 Live Migration: Migrated Tenant 4 (BioGenomics, 3 keys) Node 1 -> Node 2 & purged source"
+    },
+    {
+      "version": 8,
+      "event": "Reconciled bare-metal Node 1 after cold reboot"
+    }
+  ]
+}

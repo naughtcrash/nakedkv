@@ -72,9 +72,11 @@ begin
    Provision_Tenant_Atomic
      (Inst, Mgmt, Prov_Sess, 1, 1, 256, Mode_A_Shared, Policy_Tenant_Local_Evict,
       To_Bytes ("ro1"), To_Bytes ("rw1"), To_Bytes ("adm1"), St);
-   Inst.Tenants.Tenants (1).Rate_Burst_Cap    := 1_000_000;
-   Inst.Tenants.Tenants (1).Rate_Limit_Tokens := 1_000_000;
-   Inst.Tenants.Tenants (1).CPU_Work_Budget   := 1_000_000_000;
+   Inst.Tenants.Tenants (1).Rate_Burst_Cap     := 1_000_000;
+   Inst.Tenants.Tenants (1).Rate_Limit_Tokens  := 1_000_000;
+   Inst.Tenants.Tenants (1).Net_Byte_Burst_Cap := 1_000_000_000;
+   Inst.Tenants.Tenants (1).Net_Byte_Tokens    := 1_000_000_000;
+   Inst.Tenants.Tenants (1).CPU_Work_Budget    := 1_000_000_000;
 
    Provision_Tenant_Atomic
      (Inst, Mgmt, Prov_Sess, 2, 2, 16, Mode_A_Shared, Policy_Tenant_Local_Evict,

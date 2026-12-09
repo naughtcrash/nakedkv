@@ -12,9 +12,13 @@ with NakedKV_Auth;      use NakedKV_Auth;
 with NakedKV_Sharding;  use NakedKV_Sharding;
 with NakedKV_Memory;    use NakedKV_Memory;
 with NakedKV_Engine;    use NakedKV_Engine;
-with NakedKV_RESP;      use NakedKV_RESP;
-with NakedKV_Workers;   use NakedKV_Workers;
-with NakedKV_Mgmt;      use NakedKV_Mgmt;
+with NakedKV_RESP;        use NakedKV_RESP;
+with NakedKV_Crypto;      use NakedKV_Crypto;
+with NakedKV_Scheduler;   use NakedKV_Scheduler;
+with NakedKV_Placement;   use NakedKV_Placement;
+with NakedKV_Replication; use NakedKV_Replication;
+with NakedKV_Workers;     use NakedKV_Workers;
+with NakedKV_Mgmt;        use NakedKV_Mgmt;
 
 procedure Test_NakedKV_Suite is
 
@@ -544,6 +548,313 @@ procedure Test_NakedKV_Suite is
       Put_Line ("[PASS] 5,000-Op Multi-Tenant Property Oracle, 2,000-Case RESP2 Fuzzer, Memory & Migration");
    end Test_Property_Oracle_And_Fuzzer;
 
+   ---------------------------------------------------------------------------
+   --  6. M8 Weighted DRR Scheduling, Connection Limits & Byte Budgets      --
+   ---------------------------------------------------------------------------
+   procedure Test_M8_Resource_Isolation is
+      St     : Op_Status;
+      DRR    : DRR_Scheduler;
+      Found  : Boolean;
+      Sel_T  : Opt_Tenant_ID;
+      C1_Cnt : Natural := 0;
+      C2_Cnt : Natural := 0;
+      Admit  : Boolean;
+      Sess_1 : Session_Context := Unauthenticated_Session;
+      Resp   : Encoded_Response;
+   begin
+      Bootstrap_Cluster;
+      Provision_Tenant_Atomic
+        (Inst, Mgmt, Prov_Sess, 801, 1, 16, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro1"), To_Bytes ("rw1"), To_Bytes ("adm1"), St);
+      Provision_Tenant_Atomic
+        (Inst, Mgmt, Prov_Sess, 802, 2, 16, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro2"), To_Bytes ("rw2"), To_Bytes ("adm2"), St);
+
+      --  Configure Weight=3 on Tenant 1 vs Weight=1 on Tenant 2 (3:1 DRR ratio)
+      Configure_Tenant_Resource_Limits
+        (Inst.Tenants, 1, New_Weight => 3, New_Max_Conns => 2, New_Byte_Burst => 60, Success => Admit);
+      Check (Admit, "M8 config Tenant 1");
+      Configure_Tenant_Resource_Limits
+        (Inst.Tenants, 2, New_Weight => 1, New_Max_Conns => 2, New_Byte_Burst => 4096, Success => Admit);
+      Check (Admit, "M8 config Tenant 2");
+
+      Init_DRR (DRR);
+      for Q in 1 .. 40 loop
+         pragma Unreferenced (Q);
+         Notify_Request_Arrived (DRR, 1, Admit);
+         Check (Admit, "Enqueue DRR T1");
+         Notify_Request_Arrived (DRR, 2, Admit);
+         Check (Admit, "Enqueue DRR T2");
+      end loop;
+
+      for Round in 1 .. 40 loop
+         pragma Unreferenced (Round);
+         Schedule_Next_DRR (DRR, Inst.Tenants, 100, Found, Sel_T);
+         Check (Found, "DRR schedules active tenant");
+         if Sel_T = 1 then
+            C1_Cnt := C1_Cnt + 1;
+         elsif Sel_T = 2 then
+            C2_Cnt := C2_Cnt + 1;
+         end if;
+      end loop;
+      Check (C1_Cnt = 30 and then C2_Cnt = 10,
+             "Weighted DRR enforces exact 3:1 (30 vs 10) fair work share");
+
+      --  Max_Connections enforcement (cap = 2 for Tenant 1)
+      Try_Open_Connection (Inst.Tenants, 1, Admit);
+      Check (Admit, "Conn 1 admitted");
+      Try_Open_Connection (Inst.Tenants, 1, Admit);
+      Check (Admit, "Conn 2 admitted");
+      Try_Open_Connection (Inst.Tenants, 1, Admit);
+      Check (not Admit, "Conn 3 rejected at Max_Connections=2");
+      Close_Connection (Inst.Tenants, 1);
+      Try_Open_Connection (Inst.Tenants, 1, Admit);
+      Check (Admit, "Conn admitted after close");
+      Close_Connection (Inst.Tenants, 1);
+
+      --  Network bandwidth byte-token throttling (cap = 60 bytes on Tenant 1)
+      Run_Inline (Inst, Sess_1, "AUTH 1 rw1", 1000, Resp);
+      Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF, "Auth T1 before byte cap");
+      Run_Inline (Inst, Sess_1, "SET bigkey 0123456789012345678901234567890123456789", 1000, Resp);
+      Run_Inline (Inst, Sess_1, "SET bigkey 0123456789012345678901234567890123456789", 1000, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('-'),
+             "Tenant 1 throttled when Net_Byte_Tokens exhausted");
+
+      Put_Line ("[PASS] M8 Weighted DRR Fair Scheduling, Max_Connections & Bandwidth Budgets");
+   end Test_M8_Resource_Isolation;
+
+   ---------------------------------------------------------------------------
+   --  7. M9/M10 Ed25519 Signed Mgmt, Anti-Replay, ChaCha20-Poly1305 & TTL  --
+   ---------------------------------------------------------------------------
+   procedure Test_M9_M10_Crypto_And_Security is
+      Prov_Seed : constant Bytes_32_Array := (1 => 16#55#, 32 => 16#AA#, others => 16#11#);
+      Prov_PK   : Bytes_32_Array;
+      Srv_Seed  : constant Bytes_32_Array := (1 => 16#99#, 32 => 16#77#, others => 16#22#);
+      Srv_PK    : Bytes_32_Array;
+      Eph_Ent   : constant Bytes_32_Array := (1 => 16#33#, 32 => 16#44#, others => 16#55#);
+      Cli_SK    : constant Bytes_32_Array := (1 => 16#66#, 32 => 16#88#, others => 16#CC#);
+      Cli_PK    : Bytes_32_Array;
+      Srv_Hello : Bytes_96_Array;
+      Srv_Chan  : AEAD_Channel_Context;
+      Cli_Chan  : AEAD_Channel_Context;
+      HS_OK     : Boolean;
+      Frame_Buf : Byte_Array (1 .. Max_Signed_Frame_Len);
+      Frame_Len : Natural;
+      Resp      : Encoded_Response;
+      Wire_Buf  : Byte_Array (1 .. Max_AEAD_Wire_Len);
+      Wire_Len  : Natural;
+      Plain_Out : Byte_Array (1 .. Max_AEAD_Plain_Len);
+      Plain_Len : Natural;
+      Consumed  : Natural;
+      Seal_OK   : Boolean;
+      Complete  : Boolean;
+      Auth_Fail : Boolean;
+      Sess_TTL  : Session_Context := Unauthenticated_Session;
+   begin
+      Bootstrap_Cluster;
+      Derive_Ed25519_Public_Key (Prov_Seed, Prov_PK);
+      Install_Provider_Ed25519_Public_Key (Inst.Auth, Prov_PK);
+
+      --  1. Signed Management PROVISION (Nonce = 1)
+      declare
+         Pay : constant Byte_Array :=
+           To_Bytes ("*6" & ASCII.CR & ASCII.LF &
+                     "$9" & ASCII.CR & ASCII.LF & "PROVISION" & ASCII.CR & ASCII.LF &
+                     "$1" & ASCII.CR & ASCII.LF & "5" & ASCII.CR & ASCII.LF &
+                     "$2" & ASCII.CR & ASCII.LF & "16" & ASCII.CR & ASCII.LF &
+                     "$3" & ASCII.CR & ASCII.LF & "ro5" & ASCII.CR & ASCII.LF &
+                     "$3" & ASCII.CR & ASCII.LF & "rw5" & ASCII.CR & ASCII.LF &
+                     "$4" & ASCII.CR & ASCII.LF & "adm5" & ASCII.CR & ASCII.LF);
+      begin
+         Sign_Management_Request (Prov_Seed, 1, Pay, Frame_Buf, Frame_Len);
+         Execute_Signed_Management_Frame (Inst, Mgmt, Frame_Buf (1 .. Frame_Len), Resp);
+         Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF
+                and then Inst.Tenants.Tenants (5).State = State_Active,
+                "Valid Ed25519-signed PROVISION accepted");
+
+         --  Replay exact same signed frame (Nonce = 1 <= Last_Signed_Nonce=1) -> REJECTED!
+         Execute_Signed_Management_Frame (Inst, Mgmt, Frame_Buf (1 .. Frame_Len), Resp);
+         Check (Resp.Bytes (1) = Character'Pos ('-'),
+                "Replayed Ed25519 management frame strictly rejected");
+
+         --  New Nonce = 2 but 1-bit signature tamper -> REJECTED!
+         Sign_Management_Request (Prov_Seed, 2, Pay, Frame_Buf, Frame_Len);
+         Frame_Buf (17) := Frame_Buf (17) xor 16#01#;
+         Execute_Signed_Management_Frame (Inst, Mgmt, Frame_Buf (1 .. Frame_Len), Resp);
+         Check (Resp.Bytes (1) = Character'Pos ('-')
+                and then Mgmt.Last_Signed_Nonce = 1,
+                "1-bit tampered Ed25519 management frame strictly rejected");
+      end;
+
+      --  2. Session Expiration (TTL = 500ms)
+      Configure_Tenant_Session_TTL (Inst.Auth, 5, 500);
+      Run_Inline (Inst, Sess_TTL, "AUTH 5 rw5", 1000, Resp);
+      Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF, "Auth T5 with 500ms TTL");
+      Run_Inline (Inst, Sess_TTL, "SET ttl_k ok", 1400, Resp);
+      Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF, "Session valid at t=1400");
+      Run_Inline (Inst, Sess_TTL, "GET ttl_k", 1500, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('-'), "Expired session rejected at t=1500");
+
+      --  3. Authenticated X25519 + Ed25519 + HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305 AEAD
+      Derive_Ed25519_Public_Key (Srv_Seed, Srv_PK);
+      Derive_X25519_Public (Cli_SK, Cli_PK);
+      Server_Accept_Encrypted_Handshake (Cli_PK, Eph_Ent, Srv_Seed, Srv_Hello, Srv_Chan);
+      Client_Complete_Encrypted_Handshake (Cli_SK, Cli_PK, Srv_Hello, Srv_PK, HS_OK, Cli_Chan);
+      Check (HS_OK and then Cli_Chan.Established and then Srv_Chan.Established,
+             "Authenticated X25519+Ed25519+HKDF-SHA256 handshake succeeded");
+
+      declare
+         Msg : constant Byte_Array := To_Bytes ("SET secret:key TopSecretPayload");
+      begin
+         AEAD_Seal_Record (Cli_Chan, Msg, Wire_Buf, Wire_Len, Seal_OK);
+         Check (Seal_OK and then Wire_Len = Msg'Length + 18, "AEAD client seal");
+
+         AEAD_Open_Next_Record
+           (Srv_Chan, Wire_Buf (1 .. Wire_Len), Complete, Auth_Fail, Consumed, Plain_Out, Plain_Len);
+         Check (Complete and then not Auth_Fail and then Plain_Len = Msg'Length
+                and then Plain_Out (1 .. Plain_Len) = Msg,
+                "AEAD server open matches plaintext");
+
+         --  Flip 1 bit in Poly1305 tag -> MUST fail authentication and zeroize Plain_Out!
+         AEAD_Seal_Record (Cli_Chan, Msg, Wire_Buf, Wire_Len, Seal_OK);
+         Wire_Buf (Wire_Len) := Wire_Buf (Wire_Len) xor 16#80#;
+         AEAD_Open_Next_Record
+           (Srv_Chan, Wire_Buf (1 .. Wire_Len), Complete, Auth_Fail, Consumed, Plain_Out, Plain_Len);
+         Check (Auth_Fail and then Plain_Len = 0,
+                "Tampered ChaCha20-Poly1305 AEAD record rejected and zeroized");
+      end;
+
+      Put_Line ("[PASS] M9/M10 Ed25519 Signed Mgmt, Anti-Replay, ChaCha20-Poly1305 AEAD & Session TTL");
+   end Test_M9_M10_Crypto_And_Security;
+
+   ---------------------------------------------------------------------------
+   --  8. M13 Replication/Fencing & M14 Cross-Node Placement/Live Migration --
+   ---------------------------------------------------------------------------
+   procedure Test_M13_HA_And_M14_Distributed is
+      Node1, Node2 : NakedKV_Instance;
+      Mgmt1, Mgmt2 : Mgmt_State;
+      PS1, PS2     : Session_Context;
+      S1, S2       : Session_Context := Unauthenticated_Session;
+      Prov_Seed    : constant Bytes_32_Array := (others => 16#42#);
+      Prov_PK      : Bytes_32_Array;
+      St           : Op_Status;
+      Acc          : Boolean;
+      Found        : Boolean;
+      Rec          : Replication_Record;
+      Resp         : Encoded_Response;
+      Frame        : Byte_Array (1 .. Max_Signed_Frame_Len);
+      FLen         : Natural;
+   begin
+      Init_Instance (Node1, Num_Shards => 4, Num_Cores => 2, Local_Node => 1);
+      Init_Instance (Node2, Num_Shards => 4, Num_Cores => 2, Local_Node => 2);
+      Derive_Ed25519_Public_Key (Prov_Seed, Prov_PK);
+
+      Install_Provider_Credential (Node1.Auth, To_Bytes ("pk"));
+      Install_Provider_Ed25519_Public_Key (Node1.Auth, Prov_PK);
+      Authenticate_Provider_Session (Node1.Auth, To_Bytes ("pk"), PS1, St);
+
+      Install_Provider_Credential (Node2.Auth, To_Bytes ("pk"));
+      Install_Provider_Ed25519_Public_Key (Node2.Auth, Prov_PK);
+      Authenticate_Provider_Session (Node2.Auth, To_Bytes ("pk"), PS2, St);
+
+      Provision_Tenant_Atomic
+        (Node1, Mgmt1, PS1, 1, 1, 16, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro"), To_Bytes ("rw"), To_Bytes ("adm"), St);
+      Provision_Tenant_Atomic
+        (Node2, Mgmt2, PS2, 1, 1, 16, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro"), To_Bytes ("rw"), To_Bytes ("adm"), St);
+
+      --  M13: Configure Node 1 = PRIMARY (epoch=1, token=1), Node 2 = REPLICA (epoch=1, token=1)
+      Configure_Replication_Role (Node1.Repl, Role_Primary, 1, 1, Acc);
+      Check (Acc, "Node1 Primary epoch=1");
+      Configure_Replication_Role (Node2.Repl, Role_Replica, 1, 1, Acc);
+      Check (Acc, "Node2 Replica epoch=1");
+
+      Run_Inline (Node1, S1, "AUTH 1 rw", 1000, Resp);
+      Run_Inline (Node2, S2, "AUTH 1 rw", 1000, Resp);
+
+      --  Replica rejects direct client write with -READONLY
+      Run_Inline (Node2, S2, "SET ha:key illegal", 1000, Resp);
+      Check (Resp_To_String (Resp)(1 .. 9) = "-READONLY", "Replica blocks direct client writes");
+
+      --  Primary accepts write & records sequence 1 in replication log
+      Run_Inline (Node1, S1, "SET ha:key SurvivesFailover", 1000, Resp);
+      Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF
+             and then Node1.Repl.Next_Primary_Seq = 2,
+             "Primary logs write at Seq=1");
+
+      Fetch_Log_By_Seq (Node1.Repl, 1, Found, Rec);
+      Check (Found and then Rec.Tenant = 1, "Fetch_Log_By_Seq(1) on Primary");
+
+      --  Apply replicated record on Node 2 via signed APPLYREPL frame
+      declare
+         Pkt_Hdr : constant Byte_Array (1 .. 3) := (Character'Pos ('S'), 1, 6);
+         Pkt_Raw : constant Byte_Array := Pkt_Hdr & To_Bytes ("ha:keySurvivesFailover");
+         App_Pay : constant Byte_Array :=
+           To_Bytes ("*5" & ASCII.CR & ASCII.LF &
+                     "$9" & ASCII.CR & ASCII.LF & "APPLYREPL" & ASCII.CR & ASCII.LF &
+                     "$1" & ASCII.CR & ASCII.LF & "1" & ASCII.CR & ASCII.LF &
+                     "$1" & ASCII.CR & ASCII.LF & "1" & ASCII.CR & ASCII.LF &
+                     "$1" & ASCII.CR & ASCII.LF & "1" & ASCII.CR & ASCII.LF &
+                     "$25" & ASCII.CR & ASCII.LF) & Pkt_Raw & To_Bytes (ASCII.CR & ASCII.LF);
+      begin
+         Sign_Management_Request (Prov_Seed, 1, App_Pay, Frame, FLen);
+         Execute_Signed_Management_Frame (Node2, Mgmt2, Frame (1 .. FLen), Resp);
+         Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF, "Replica APPLYREPL Seq=1");
+      end;
+
+      --  Failover: Fence deposed Node 1 with Token=2, promote Node 2 to PRIMARY (epoch=2, token=2)
+      Fence_Deposed_Node (Node1.Repl, 2);
+      Configure_Replication_Role (Node2.Repl, Role_Primary, 2, 2, Acc);
+      Check (Acc and then Can_Accept_Client_Write (Node2.Repl), "Node2 promoted to Primary epoch=2");
+
+      --  Old Primary Node 1 MUST reject split-brain write!
+      Run_Inline (Node1, S1, "SET ha:key SplitBrain", 2000, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('-'), "Fenced old primary blocks split-brain writes");
+
+      --  Promoted Primary Node 2 serves replicated data and accepts new writes!
+      Run_Inline (Node2, S2, "GET ha:key", 2000, Resp);
+      Check (Resp_To_String (Resp) = "$16" & ASCII.CR & ASCII.LF & "SurvivesFailover" & ASCII.CR & ASCII.LF,
+             "Promoted primary serves replicated write without data loss");
+
+      --  M14: Cross-node distributed partitioning (-MOVED) & live migration (-TRYAGAIN -> complete)
+      Configure_Distributed_Partitions
+        (Node2.Placement, 1, 2, (0 => 2, 1 => 1, 2 => 2, 3 => 1));
+      declare
+         Saw_Local : Boolean := False;
+         Saw_Moved : Boolean := False;
+      begin
+         for K in 1 .. 12 loop
+            Run_Inline (Node2, S2, "GET distkey" & Character'Val (64 + K), 2000, Resp);
+            if Resp.Len >= 6 and then Resp_To_String (Resp)(1 .. 6) = "-MOVED" then
+               Saw_Moved := True;
+            else
+               Saw_Local := True;
+            end if;
+         end loop;
+         Check (Saw_Local and then Saw_Moved,
+                "Cross-node distributed tenant routes local partitions and redirects remote with -MOVED");
+      end;
+
+      Freeze_Tenant_For_Migration (Node2.Placement, 1, 1, Acc);
+      Check (Acc, "Freeze Tenant 1 on Node 2 for live migration");
+      --  Reads remain available with zero downtime while writes return -TRYAGAIN!
+      Run_Inline (Node2, S2, "GET ha:key", 2000, Resp);
+      Check (Resp_To_String (Resp) = "$16" & ASCII.CR & ASCII.LF & "SurvivesFailover" & ASCII.CR & ASCII.LF,
+             "Migrating tenant serves zero-downtime reads during export freeze");
+      Run_Inline (Node2, S2, "SET ha:key blocked_during_mig", 2000, Resp);
+      Check (Resp.Len >= 9 and then Resp_To_String (Resp)(1 .. 9) = "-TRYAGAIN",
+             "Migrating tenant returns -TRYAGAIN on writes during atomic handoff");
+
+      Complete_Tenant_Migration_Source (Node2.Placement, 1, 1, Acc);
+      Check (Acc, "Complete Tenant 1 migration to Node 1");
+      Run_Inline (Node2, S2, "GET ha:key", 2000, Resp);
+      Check (Resp_To_String (Resp)(1 .. 8) = "-MOVED 1",
+             "Completed migration redirects clients to destination Node 1 with -MOVED 1");
+
+      Put_Line ("[PASS] M13 HA Replication/Fencing/Failover & M14 Cross-Node Sharding/Migration");
+   end Test_M13_HA_And_M14_Distributed;
+
 begin
    Put_Line ("=== NakedKV Host Verification & Isolation Test Suite ===");
    Test_Namespace_And_Binary_Safety;
@@ -551,5 +862,8 @@ begin
    Test_RBAC_And_Lifecycle_Epochs;
    Test_Quota_Eviction_And_Noisy_Neighbor;
    Test_Property_Oracle_And_Fuzzer;
+   Test_M8_Resource_Isolation;
+   Test_M9_M10_Crypto_And_Security;
+   Test_M13_HA_And_M14_Distributed;
    Put_Line ("=== ALL HOST TESTS PASSED (" & Natural'Image (Tests_Passed) & " assertions verified) ===");
 end Test_NakedKV_Suite;

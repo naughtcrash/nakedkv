@@ -1,3 +1,5 @@
+with "../verification/spark/sparknacl_build.gpr";
+
 project NakedKV_Host_Tests is
 
    for Source_Dirs use
@@ -10,6 +12,7 @@ project NakedKV_Host_Tests is
       "../memory",
       "../engine",
       "../protocol",
+      "../replication",
       "../workers",
       "../management",
       "../control-plane",
@@ -17,7 +20,11 @@ project NakedKV_Host_Tests is
 
    for Object_Dir use "obj";
    for Exec_Dir use "bin";
-   for Main use ("test_nakedkv_suite.adb", "nakedkv_resp_stdio.adb", "reference_cloud_demo.adb");
+   for Main use
+     ("test_nakedkv_suite.adb",
+      "nakedkv_resp_stdio.adb",
+      "reference_cloud_demo.adb",
+      "nakedkv_secure_cli.adb");
 
    package Compiler is
       for Default_Switches ("Ada") use

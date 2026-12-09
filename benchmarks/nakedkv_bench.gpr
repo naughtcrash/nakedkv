@@ -1,3 +1,5 @@
+with "../verification/spark/sparknacl_build.gpr";
+
 project NakedKV_Bench is
 
    for Source_Dirs use
@@ -10,13 +12,14 @@ project NakedKV_Bench is
       "../memory",
       "../engine",
       "../protocol",
+      "../replication",
       "../workers",
       "../management",
       ".");
 
    for Object_Dir use "obj";
    for Exec_Dir use "bin";
-   for Main use ("host_engine_bench.adb");
+   for Main use ("host_engine_bench.adb", "nakedkv_host_tcp_server.adb");
 
    package Compiler is
       for Default_Switches ("Ada") use
