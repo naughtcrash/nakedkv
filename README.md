@@ -3,6 +3,10 @@
 **Formally Verified, Bare-Metal, Multicore, Multi-Tenant In-Memory Database**  
 *No OS. Just data.*
 
+> [!WARNING]
+> **Research Prototype — Not for Production Use.**  
+> NakedKV is an experimental systems and formal-verification research project. It has not undergone an external third-party security audit or physical production server burn-in (`M11`), uses volatile in-memory storage, and includes non-SPARK bare-metal hardware/driver components in its Trusted Computing Base. Do **not** deploy NakedKV in production or expose it to untrusted networks.
+
 ---
 
 ## Overview
