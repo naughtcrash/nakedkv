@@ -217,6 +217,808 @@ package body NakedKV_Workers is
    end Encode_PubSub_Control_Frame;
 
    ---------------------------------------------------------------------------
+   --  Modular Structured-Type Single-Key Executor (Hashes/Lists/Sets/ZSets)--
+   --  Does not touch Inst.Shards, eliminating 8-shard array frame VCs!     --
+   ---------------------------------------------------------------------------
+   procedure Exec_Structured_Key_Command
+     (Structures : in out Struct_Arena;
+      Tenants    : in out Tenant_Registry;
+      Proto      : Resp_Proto_Ver;
+      T          : Tenant_ID;
+      Key        : Key_Type;
+      Str_Ex     : Boolean;
+      Cmd        : Parsed_Command;
+      Handled    : out Boolean;
+      Resp       : out Encoded_Response)
+     with Pre  => Struct_Arena_Well_Formed (Structures)
+                  and then Registry_Well_Formed (Tenants)
+                  and then Tenants.Tenants (T).State = State_Active
+                  and then Is_Canonical_Key (Key)
+                  and then Cmd.Argc in 2 .. Max_Args,
+          Post => Struct_Arena_Well_Formed (Structures)
+                  and then Registry_Well_Formed (Tenants)
+                  and then (if not Handled then
+                              Tenants.Tenants (T).State = Tenants'Old.Tenants (T).State)
+                  and then (if Handled then Resp.Len in 1 .. Max_Wire_Resp)
+   is
+      Verb : constant Resp_Arg := Cmd.Args (1);
+   begin
+      Handled := True;
+      Encode_Simple_String ("OK", Resp);
+
+      if Arg_Equals_Upper (Verb, "HSET") then
+         if Cmd.Argc /= 4 or else Cmd.Args (4).Len > Max_Key_Len then
+            Encode_Error ("ERR wrong number/size of arguments for 'hset' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            F_OK  : Boolean;
+            F_Key : Key_Type;
+            Added : Natural;
+            St    : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
+            if not F_OK then
+               Encode_Status_Error (Status_Invalid_Argument, Resp);
+               return;
+            end if;
+            Struct_HSet
+              (Structures, Tenants, T, Key, F_Key,
+               Cmd.Args (4).Bytes (1 .. Cmd.Args (4).Len), Added, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (Added), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "HGET") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'hget' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            F_OK  : Boolean;
+            F_Key : Key_Type;
+            Found : Boolean;
+            V     : Value_Type;
+            St    : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
+            if not F_OK then
+               Encode_Null (Proto, Resp);
+               return;
+            end if;
+            Struct_HGet (Structures, T, Key, F_Key, Found, V, St);
+            if St /= Status_OK then
+               Encode_Status_Error (St, Resp);
+            elsif Found then
+               Encode_Bulk_Value (V, Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "HDEL") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'hdel' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            F_OK  : Boolean;
+            F_Key : Key_Type;
+            Rem_N : Natural;
+            St    : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
+            if not F_OK then
+               Encode_Integer (0, Resp);
+               return;
+            end if;
+            Struct_HDel (Structures, Tenants, T, Key, F_Key, Rem_N, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (Rem_N), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "HEXISTS") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'hexists' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            F_OK : Boolean;
+            F_K  : Key_Type;
+            Ex   : Boolean;
+            St   : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), F_OK, F_K);
+            if not F_OK then
+               Encode_Integer (0, Resp);
+               return;
+            end if;
+            Struct_HExists (Structures, T, Key, F_K, Ex, St);
+            if St = Status_OK then
+               Encode_Integer ((if Ex then 1 else 0), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "HLEN")
+        or else Arg_Equals_Upper (Verb, "LLEN")
+        or else Arg_Equals_Upper (Verb, "SCARD")
+        or else Arg_Equals_Upper (Verb, "ZCARD")
+      then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Exp_K : constant Struct_Kind :=
+              (if Arg_Equals_Upper (Verb, "HLEN") then Kind_Hash
+               elsif Arg_Equals_Upper (Verb, "LLEN") then Kind_List
+               elsif Arg_Equals_Upper (Verb, "SCARD") then Kind_Set
+               else Kind_ZSet);
+            Ln    : Natural;
+            St    : Op_Status;
+         begin
+            Struct_Len_By_Kind (Structures, T, Key, Exp_K, Ln, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (Ln), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "LPUSH") or else Arg_Equals_Upper (Verb, "RPUSH") then
+         if Cmd.Argc /= 3 or else Cmd.Args (3).Len > Max_Key_Len then
+            Encode_Error ("ERR wrong number/size of arguments for list push", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            N_Len : Natural;
+            St    : Op_Status;
+         begin
+            Struct_List_Push
+              (Structures, Tenants, T, Key,
+               Cmd.Args (3).Bytes (1 .. Cmd.Args (3).Len),
+               Arg_Equals_Upper (Verb, "LPUSH"), N_Len, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (N_Len), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "LPOP") or else Arg_Equals_Upper (Verb, "RPOP") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for list pop", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Found : Boolean;
+            V     : Value_Type;
+            St    : Op_Status;
+         begin
+            Struct_List_Pop
+              (Structures, Tenants, T, Key,
+               Arg_Equals_Upper (Verb, "LPOP"), Found, V, St);
+            if St /= Status_OK then
+               Encode_Status_Error (St, Resp);
+            elsif Found then
+               Encode_Bulk_Value (V, Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "SADD") or else Arg_Equals_Upper (Verb, "SREM") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for set command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            M_OK : Boolean;
+            M_K  : Key_Type;
+            Cnt  : Natural;
+            St   : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), M_OK, M_K);
+            if not M_OK then
+               Encode_Status_Error (Status_Invalid_Argument, Resp);
+               return;
+            end if;
+            if Arg_Equals_Upper (Verb, "SADD") then
+               Struct_SAdd (Structures, Tenants, T, Key, M_K, Cnt, St);
+            else
+               Struct_SRem (Structures, Tenants, T, Key, M_K, Cnt, St);
+            end if;
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (Cnt), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "SISMEMBER") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'sismember' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            M_OK : Boolean;
+            M_K  : Key_Type;
+            Is_M : Boolean;
+            St   : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), M_OK, M_K);
+            if not M_OK then
+               Encode_Integer (0, Resp);
+               return;
+            end if;
+            Struct_SIsMember (Structures, T, Key, M_K, Is_M, St);
+            if St = Status_OK then
+               Encode_Integer ((if Is_M then 1 else 0), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "ZADD") then
+         if Cmd.Argc /= 4 then
+            Encode_Error ("ERR wrong number of arguments for 'zadd' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Sc_V : Value_Type;
+            Sc_O : Boolean;
+            Sc_I : Integer_64;
+            M_OK : Boolean;
+            M_K  : Key_Type;
+            Add  : Natural;
+            St   : Op_Status;
+         begin
+            Arg_To_Value (Cmd.Args (3), Sc_V);
+            Parse_Int64 (Sc_V, Sc_O, Sc_I);
+            Arg_To_Key (Cmd.Args (4), M_OK, M_K);
+            if not Sc_O or else not M_OK then
+               Encode_Error ("ERR value is not a valid integer score or member", Resp);
+               return;
+            end if;
+            Struct_ZAdd (Structures, Tenants, T, Key, Sc_I, M_K, Add, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (Add), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "ZREM") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'zrem' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            M_OK : Boolean;
+            M_K  : Key_Type;
+            RemN : Natural;
+            St   : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), M_OK, M_K);
+            if not M_OK then
+               Encode_Integer (0, Resp);
+               return;
+            end if;
+            Struct_ZRem (Structures, Tenants, T, Key, M_K, RemN, St);
+            if St = Status_OK then
+               Encode_Integer (Integer_64 (RemN), Resp);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "ZSCORE") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'zscore' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            M_OK  : Boolean;
+            M_K   : Key_Type;
+            Found : Boolean;
+            Sc_I  : Integer_64;
+            Fmt_V : Value_Type;
+            St    : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), M_OK, M_K);
+            if not M_OK then
+               Encode_Null (Proto, Resp);
+               return;
+            end if;
+            Struct_ZScore (Structures, T, Key, M_K, Found, Sc_I, St);
+            if St /= Status_OK then
+               Encode_Status_Error (St, Resp);
+            elsif Found then
+               Format_Int64 (Sc_I, Fmt_V);
+               Encode_Bulk_Value (Fmt_V, Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "ZRANK") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'zrank' command", Resp);
+            return;
+         elsif Str_Ex then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            M_OK  : Boolean;
+            M_K   : Key_Type;
+            Found : Boolean;
+            Rnk   : Natural;
+            St    : Op_Status;
+         begin
+            Arg_To_Key (Cmd.Args (3), M_OK, M_K);
+            if not M_OK then
+               Encode_Null (Proto, Resp);
+               return;
+            end if;
+            Struct_ZRank (Structures, T, Key, M_K, Found, Rnk, St);
+            if St /= Status_OK then
+               Encode_Status_Error (St, Resp);
+            elsif Found then
+               Encode_Integer (Integer_64 (Rnk), Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+         end;
+
+      else
+         Handled := False;
+      end if;
+   end Exec_Structured_Key_Command;
+
+   ---------------------------------------------------------------------------
+   --  Modular Single-Shard String KV Executor (GET/SET/DEL/INCR/TTL)       --
+   --  Operates on a single Shard_Store (Inst.Shards (Shd)), so non-target  --
+   --  shards require zero quantified frame reasoning!                      --
+   ---------------------------------------------------------------------------
+   procedure Exec_String_Key_Command
+     (Shard      : in out Shard_Store;
+      Structures : in out Struct_Arena;
+      Tenants    : in out Tenant_Registry;
+      Repl       : in out Replication_Controller;
+      Metrics    : in out Metrics_Ledger;
+      Proto      : Resp_Proto_Ver;
+      T          : Tenant_ID;
+      Key        : Key_Type;
+      Owner_C    : Core_ID;
+      S_Kind     : Struct_Kind;
+      Str_Ex     : Boolean;
+      Cmd        : Parsed_Command;
+      Now_Ticks  : Tick_Type;
+      Wire_Bytes : Natural;
+      Cost       : Work_Unit_Cost;
+      Resp       : out Encoded_Response)
+     with Pre  => Store_Well_Formed (Shard)
+                  and then Struct_Arena_Well_Formed (Structures)
+                  and then Registry_Well_Formed (Tenants)
+                  and then Tenants.Tenants (T).State = State_Active
+                  and then Is_Canonical_Key (Key)
+                  and then Cmd.Argc in 2 .. Max_Args
+                  and then Wire_Bytes <= 65_536,
+          Post => Store_Well_Formed (Shard)
+                  and then Struct_Arena_Well_Formed (Structures)
+                  and then Registry_Well_Formed (Tenants)
+                  and then Resp.Len in 1 .. Max_Wire_Resp
+   is
+      Verb : constant Resp_Arg := Cmd.Args (1);
+   begin
+      if Arg_Equals_Upper (Verb, "GET") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for 'get' command", Resp);
+            return;
+         elsif S_Kind /= Kind_None then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Found : Boolean;
+            Val   : Value_Type;
+         begin
+            Engine_Get (Shard, T, Key, Now_Ticks, Found, Val);
+            if Found then
+               Encode_Bulk_Value (Val, Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+            Record_Read (Metrics, T, Owner_C, Found, Wire_Bytes, Resp.Len, Cost);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "SET") then
+         if Cmd.Argc not in 3 | 5 then
+            Encode_Error ("ERR wrong number of arguments for 'set' command", Resp);
+            return;
+         end if;
+         declare
+            Val       : Value_Type;
+            Exp_Ticks : Tick_Type := No_Expiration;
+            St        : Op_Status;
+            Did_Evict : Boolean;
+            Rm_Struct : Boolean;
+         begin
+            Arg_To_Value (Cmd.Args (3), Val);
+            if Cmd.Argc = 5 then
+               declare
+                  Opt_Val : Value_Type;
+                  Ok      : Boolean;
+                  Ttl_Num : Integer_64;
+               begin
+                  Arg_To_Value (Cmd.Args (5), Opt_Val);
+                  Parse_Int64 (Opt_Val, Ok, Ttl_Num);
+                  if not Ok or else Ttl_Num <= 0 or else Ttl_Num > 315_360_000_000 then
+                     Encode_Error ("ERR invalid expire time in 'set' command", Resp);
+                     return;
+                  end if;
+                  if Arg_Equals_Upper (Cmd.Args (4), "EX") then
+                     if Unsigned_64'Last - Now_Ticks < Unsigned_64 (Ttl_Num) * 1000 then
+                        Exp_Ticks := Unsigned_64'Last;
+                     else
+                        Exp_Ticks := Now_Ticks + Unsigned_64 (Ttl_Num) * 1000;
+                     end if;
+                  elsif Arg_Equals_Upper (Cmd.Args (4), "PX") then
+                     if Unsigned_64'Last - Now_Ticks < Unsigned_64 (Ttl_Num) then
+                        Exp_Ticks := Unsigned_64'Last;
+                     else
+                        Exp_Ticks := Now_Ticks + Unsigned_64 (Ttl_Num);
+                     end if;
+                  else
+                     Encode_Error ("ERR syntax error", Resp);
+                     return;
+                  end if;
+               end;
+            end if;
+
+            if S_Kind /= Kind_None then
+               Struct_Del (Structures, Tenants, T, Key, Rm_Struct);
+            end if;
+
+            Engine_Set
+              (Store     => Shard,
+               Reg       => Tenants,
+               Tenant    => T,
+               Key       => Key,
+               Val       => Val,
+               Expire_At => Exp_Ticks,
+               Status    => St,
+               Did_Evict => Did_Evict);
+            if St = Status_OK then
+               Append_Primary_Log
+                 (Repl, T, ROp_Set, Key, Val, Exp_Ticks);
+               Encode_Simple_String ("OK", Resp);
+               Record_Write
+                 (Metrics, T, Owner_C,
+                  Tenants.Tenants (T).Charged_Slots,
+                  Did_Evict, Wire_Bytes, Resp.Len, Cost);
+            else
+               Record_Rejection (Metrics, T, False);
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "SETNX") then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for 'setnx' command", Resp);
+            return;
+         elsif S_Kind /= Kind_None then
+            Encode_Integer (0, Resp);
+            return;
+         end if;
+         declare
+            Val      : Value_Type;
+            Inserted : Boolean;
+            St       : Op_Status;
+         begin
+            Arg_To_Value (Cmd.Args (3), Val);
+            Engine_Set_NX
+              (Shard, Tenants, T, Key, Val, Now_Ticks, Inserted, St);
+            if St = Status_OK then
+               if Inserted then
+                  Append_Primary_Log
+                    (Repl, T, ROp_Set, Key, Val, No_Expiration);
+               end if;
+               Encode_Integer ((if Inserted then 1 else 0), Resp);
+               Record_Write
+                 (Metrics, T, Owner_C,
+                  Tenants.Tenants (T).Charged_Slots,
+                  False, Wire_Bytes, Resp.Len, Cost);
+            else
+               Record_Rejection (Metrics, T, False);
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "DEL") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for 'del' command", Resp);
+            return;
+         end if;
+         declare
+            Removed_S : Boolean;
+            Removed_O : Boolean;
+            Removed   : Boolean;
+         begin
+            Engine_Del (Shard, Tenants, T, Key, Removed_S);
+            Struct_Del (Structures, Tenants, T, Key, Removed_O);
+            Removed := Removed_S or else Removed_O;
+            if Removed then
+               Append_Primary_Log
+                 (Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
+            end if;
+            Encode_Integer ((if Removed then 1 else 0), Resp);
+            Record_Write
+              (Metrics, T, Owner_C,
+               Tenants.Tenants (T).Charged_Slots,
+               False, Wire_Bytes, Resp.Len, Cost);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "GETDEL") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for 'getdel' command", Resp);
+            return;
+         elsif S_Kind /= Kind_None then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Found : Boolean;
+            Val   : Value_Type;
+         begin
+            Engine_Get_Del (Shard, Tenants, T, Key, Now_Ticks, Found, Val);
+            if Found then
+               Append_Primary_Log
+                 (Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
+               Encode_Bulk_Value (Val, Resp);
+            else
+               Encode_Null (Proto, Resp);
+            end if;
+            Record_Write
+              (Metrics, T, Owner_C,
+               Tenants.Tenants (T).Charged_Slots,
+               False, Wire_Bytes, Resp.Len, Cost);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "EXISTS") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for 'exists' command", Resp);
+            return;
+         end if;
+         declare
+            Ex : constant Boolean := Str_Ex or else (S_Kind /= Kind_None);
+         begin
+            Encode_Integer ((if Ex then 1 else 0), Resp);
+            Record_Read (Metrics, T, Owner_C, Ex, Wire_Bytes, Resp.Len, Cost);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "INCR")
+        or else Arg_Equals_Upper (Verb, "DECR")
+        or else Arg_Equals_Upper (Verb, "INCRBY")
+        or else Arg_Equals_Upper (Verb, "DECRBY")
+      then
+         if S_Kind /= Kind_None then
+            Encode_Status_Error (Status_Wrong_Type, Resp);
+            return;
+         end if;
+         declare
+            Is_By     : constant Boolean :=
+              Arg_Equals_Upper (Verb, "INCRBY")
+              or else Arg_Equals_Upper (Verb, "DECRBY");
+            Is_Neg    : constant Boolean :=
+              Arg_Equals_Upper (Verb, "DECR")
+              or else Arg_Equals_Upper (Verb, "DECRBY");
+            Delta_Val : Integer_64 := 1;
+            New_Val   : Integer_64;
+            St        : Op_Status;
+         begin
+            if (not Is_By and then Cmd.Argc /= 2)
+              or else (Is_By and then Cmd.Argc /= 3)
+            then
+               Encode_Error ("ERR wrong number of arguments", Resp);
+               return;
+            end if;
+
+            if Is_By then
+               declare
+                  Arg_V : Value_Type;
+                  Ok    : Boolean;
+                  Raw_D : Integer_64;
+               begin
+                  Arg_To_Value (Cmd.Args (3), Arg_V);
+                  Parse_Int64 (Arg_V, Ok, Raw_D);
+                  if not Ok then
+                     Encode_Status_Error (Status_Not_Integer, Resp);
+                     return;
+                  end if;
+                  if Is_Neg then
+                     if Raw_D = Integer_64'First then
+                        Encode_Status_Error (Status_Numeric_Overflow, Resp);
+                        return;
+                     end if;
+                     Delta_Val := -Raw_D;
+                  else
+                     Delta_Val := Raw_D;
+                  end if;
+               end;
+            elsif Is_Neg then
+               Delta_Val := -1;
+            end if;
+
+            Engine_Incr_By
+              (Shard, Tenants, T, Key, Delta_Val,
+               Now_Ticks, New_Val, St);
+            if St = Status_OK then
+               declare
+                  Fmt_V : Value_Type;
+               begin
+                  Format_Int64 (New_Val, Fmt_V);
+                  Append_Primary_Log
+                    (Repl, T, ROp_Set, Key, Fmt_V, No_Expiration);
+               end;
+               Encode_Integer (New_Val, Resp);
+               Record_Write
+                 (Metrics, T, Owner_C,
+                  Tenants.Tenants (T).Charged_Slots,
+                  False, Wire_Bytes, Resp.Len, Cost);
+            else
+               Encode_Status_Error (St, Resp);
+            end if;
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "EXPIRE")
+        or else Arg_Equals_Upper (Verb, "PEXPIRE")
+      then
+         if Cmd.Argc /= 3 then
+            Encode_Error ("ERR wrong number of arguments for expire command", Resp);
+            return;
+         end if;
+         declare
+            Is_Ms   : constant Boolean := Arg_Equals_Upper (Verb, "PEXPIRE");
+            Arg_V   : Value_Type;
+            Ok      : Boolean;
+            Dur_Num : Integer_64;
+            Deadln  : Tick_Type;
+            Updated : Boolean;
+         begin
+            Arg_To_Value (Cmd.Args (3), Arg_V);
+            Parse_Int64 (Arg_V, Ok, Dur_Num);
+            if not Ok or else Dur_Num > 315_360_000_000 then
+               Encode_Status_Error (Status_Not_Integer, Resp);
+               return;
+            end if;
+            if Dur_Num <= 0 then
+               Deadln := (if Now_Ticks = 0 then 1 else Now_Ticks);
+               if Now_Ticks = 0 then
+                  declare
+                     Was_Rm : Boolean;
+                  begin
+                     if Engine_Exists (Shard, T, Key, Now_Ticks) then
+                        Engine_Del (Shard, Tenants, T, Key, Was_Rm);
+                        Encode_Integer (1, Resp);
+                     else
+                        Encode_Integer (0, Resp);
+                     end if;
+                     return;
+                  end;
+               end if;
+            else
+               declare
+                  Add_Ms : constant Unsigned_64 :=
+                    (if Is_Ms then Unsigned_64 (Dur_Num)
+                     else Unsigned_64 (Dur_Num) * 1000);
+               begin
+                  if Unsigned_64'Last - Now_Ticks < Add_Ms then
+                     Deadln := Unsigned_64'Last;
+                  else
+                     Deadln := Now_Ticks + Add_Ms;
+                  end if;
+                  if Deadln = No_Expiration then
+                     Deadln := 1;
+                  end if;
+               end;
+            end if;
+
+            Engine_Set_Expire
+              (Shard, Tenants, T, Key, Now_Ticks, Deadln, Updated);
+            Encode_Integer ((if Updated then 1 else 0), Resp);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "TTL")
+        or else Arg_Equals_Upper (Verb, "PTTL")
+      then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for ttl command", Resp);
+            return;
+         end if;
+         declare
+            Pttl_Ms : constant Integer_64 :=
+              (if S_Kind /= Kind_None then -1
+               else Engine_PTTL (Shard, T, Key, Now_Ticks));
+         begin
+            if Arg_Equals_Upper (Verb, "PTTL") or else Pttl_Ms < 0 then
+               Encode_Integer (Pttl_Ms, Resp);
+            else
+               Encode_Integer
+                 (Pttl_Ms / 1000 + (if Pttl_Ms mod 1000 >= 500 then 1 else 0),
+                  Resp);
+            end if;
+            Record_Read (Metrics, T, Owner_C, Pttl_Ms >= -1, Wire_Bytes, Resp.Len, Cost);
+         end;
+
+      elsif Arg_Equals_Upper (Verb, "PERSIST") then
+         if Cmd.Argc /= 2 then
+            Encode_Error ("ERR wrong number of arguments for 'persist' command", Resp);
+            return;
+         end if;
+         declare
+            Persisted : Boolean;
+         begin
+            Engine_Persist
+              (Shard, Tenants, T, Key, Now_Ticks, Persisted);
+            Encode_Integer ((if Persisted then 1 else 0), Resp);
+         end;
+
+      else
+         Metrics.Protocol_Errs :=
+           (if Metrics.Protocol_Errs < Unsigned_64'Last
+            then Metrics.Protocol_Errs + 1
+            else Unsigned_64'Last);
+         Encode_Error ("ERR unknown or unsupported command in NakedKV", Resp);
+      end if;
+   end Exec_String_Key_Command;
+
+   ---------------------------------------------------------------------------
    --  Core Single/Multi-Key Command Executor (invoked directly or via EXEC)--
    ---------------------------------------------------------------------------
    procedure Execute_Core_Command
@@ -795,737 +1597,41 @@ package body NakedKV_Workers is
                   end case;
                end if;
                return;
-
-            --  Structured Data Types: Hashes, Lists, Sets, Sorted Sets
-            elsif Arg_Equals_Upper (Verb, "HSET") then
-               if Cmd.Argc /= 4 or else Cmd.Args (4).Len > Max_Key_Len then
-                  Encode_Error ("ERR wrong number/size of arguments for 'hset' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  F_OK  : Boolean;
-                  F_Key : Key_Type;
-                  Added : Natural;
-                  St    : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
-                  if not F_OK then
-                     Encode_Status_Error (Status_Invalid_Argument, Resp);
-                     return;
-                  end if;
-                  Struct_HSet
-                    (Inst.Structures, Inst.Tenants, T, Key, F_Key,
-                     Cmd.Args (4).Bytes (1 .. Cmd.Args (4).Len), Added, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (Added), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "HGET") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'hget' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  F_OK  : Boolean;
-                  F_Key : Key_Type;
-                  Found : Boolean;
-                  V     : Value_Type;
-                  St    : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
-                  if not F_OK then
-                     Encode_Null (Session.Proto, Resp);
-                     return;
-                  end if;
-                  Struct_HGet (Inst.Structures, T, Key, F_Key, Found, V, St);
-                  if St /= Status_OK then
-                     Encode_Status_Error (St, Resp);
-                  elsif Found then
-                     Encode_Bulk_Value (V, Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "HDEL") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'hdel' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  F_OK  : Boolean;
-                  F_Key : Key_Type;
-                  Rem_N : Natural;
-                  St    : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), F_OK, F_Key);
-                  if not F_OK then
-                     Encode_Integer (0, Resp);
-                     return;
-                  end if;
-                  Struct_HDel (Inst.Structures, Inst.Tenants, T, Key, F_Key, Rem_N, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (Rem_N), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "HEXISTS") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'hexists' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  F_OK : Boolean;
-                  F_K  : Key_Type;
-                  Ex   : Boolean;
-                  St   : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), F_OK, F_K);
-                  if not F_OK then
-                     Encode_Integer (0, Resp);
-                     return;
-                  end if;
-                  Struct_HExists (Inst.Structures, T, Key, F_K, Ex, St);
-                  if St = Status_OK then
-                     Encode_Integer ((if Ex then 1 else 0), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "HLEN")
-              or else Arg_Equals_Upper (Verb, "LLEN")
-              or else Arg_Equals_Upper (Verb, "SCARD")
-              or else Arg_Equals_Upper (Verb, "ZCARD")
-            then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Exp_K : constant Struct_Kind :=
-                    (if Arg_Equals_Upper (Verb, "HLEN") then Kind_Hash
-                     elsif Arg_Equals_Upper (Verb, "LLEN") then Kind_List
-                     elsif Arg_Equals_Upper (Verb, "SCARD") then Kind_Set
-                     else Kind_ZSet);
-                  Ln    : Natural;
-                  St    : Op_Status;
-               begin
-                  Struct_Len_By_Kind (Inst.Structures, T, Key, Exp_K, Ln, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (Ln), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "LPUSH") or else Arg_Equals_Upper (Verb, "RPUSH") then
-               if Cmd.Argc /= 3 or else Cmd.Args (3).Len > Max_Key_Len then
-                  Encode_Error ("ERR wrong number/size of arguments for list push", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  N_Len : Natural;
-                  St    : Op_Status;
-               begin
-                  Struct_List_Push
-                    (Inst.Structures, Inst.Tenants, T, Key,
-                     Cmd.Args (3).Bytes (1 .. Cmd.Args (3).Len),
-                     Arg_Equals_Upper (Verb, "LPUSH"), N_Len, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (N_Len), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "LPOP") or else Arg_Equals_Upper (Verb, "RPOP") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for list pop", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Found : Boolean;
-                  V     : Value_Type;
-                  St    : Op_Status;
-               begin
-                  Struct_List_Pop
-                    (Inst.Structures, Inst.Tenants, T, Key,
-                     Arg_Equals_Upper (Verb, "LPOP"), Found, V, St);
-                  if St /= Status_OK then
-                     Encode_Status_Error (St, Resp);
-                  elsif Found then
-                     Encode_Bulk_Value (V, Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "SADD") or else Arg_Equals_Upper (Verb, "SREM") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for set command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  M_OK : Boolean;
-                  M_K  : Key_Type;
-                  Cnt  : Natural;
-                  St   : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), M_OK, M_K);
-                  if not M_OK then
-                     Encode_Status_Error (Status_Invalid_Argument, Resp);
-                     return;
-                  end if;
-                  if Arg_Equals_Upper (Verb, "SADD") then
-                     Struct_SAdd (Inst.Structures, Inst.Tenants, T, Key, M_K, Cnt, St);
-                  else
-                     Struct_SRem (Inst.Structures, Inst.Tenants, T, Key, M_K, Cnt, St);
-                  end if;
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (Cnt), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "SISMEMBER") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'sismember' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  M_OK : Boolean;
-                  M_K  : Key_Type;
-                  Is_M : Boolean;
-                  St   : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), M_OK, M_K);
-                  if not M_OK then
-                     Encode_Integer (0, Resp);
-                     return;
-                  end if;
-                  Struct_SIsMember (Inst.Structures, T, Key, M_K, Is_M, St);
-                  if St = Status_OK then
-                     Encode_Integer ((if Is_M then 1 else 0), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "ZADD") then
-               if Cmd.Argc /= 4 then
-                  Encode_Error ("ERR wrong number of arguments for 'zadd' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Sc_V : Value_Type;
-                  Sc_O : Boolean;
-                  Sc_I : Integer_64;
-                  M_OK : Boolean;
-                  M_K  : Key_Type;
-                  Add  : Natural;
-                  St   : Op_Status;
-               begin
-                  Arg_To_Value (Cmd.Args (3), Sc_V);
-                  Parse_Int64 (Sc_V, Sc_O, Sc_I);
-                  Arg_To_Key (Cmd.Args (4), M_OK, M_K);
-                  if not Sc_O or else not M_OK then
-                     Encode_Error ("ERR value is not a valid integer score or member", Resp);
-                     return;
-                  end if;
-                  Struct_ZAdd (Inst.Structures, Inst.Tenants, T, Key, Sc_I, M_K, Add, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (Add), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "ZREM") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'zrem' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  M_OK : Boolean;
-                  M_K  : Key_Type;
-                  RemN : Natural;
-                  St   : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), M_OK, M_K);
-                  if not M_OK then
-                     Encode_Integer (0, Resp);
-                     return;
-                  end if;
-                  Struct_ZRem (Inst.Structures, Inst.Tenants, T, Key, M_K, RemN, St);
-                  if St = Status_OK then
-                     Encode_Integer (Integer_64 (RemN), Resp);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "ZSCORE") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'zscore' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  M_OK  : Boolean;
-                  M_K   : Key_Type;
-                  Found : Boolean;
-                  Sc_I  : Integer_64;
-                  Fmt_V : Value_Type;
-                  St    : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), M_OK, M_K);
-                  if not M_OK then
-                     Encode_Null (Session.Proto, Resp);
-                     return;
-                  end if;
-                  Struct_ZScore (Inst.Structures, T, Key, M_K, Found, Sc_I, St);
-                  if St /= Status_OK then
-                     Encode_Status_Error (St, Resp);
-                  elsif Found then
-                     Format_Int64 (Sc_I, Fmt_V);
-                     Encode_Bulk_Value (Fmt_V, Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "ZRANK") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'zrank' command", Resp);
-                  return;
-               elsif Str_Ex then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  M_OK  : Boolean;
-                  M_K   : Key_Type;
-                  Found : Boolean;
-                  Rnk   : Natural;
-                  St    : Op_Status;
-               begin
-                  Arg_To_Key (Cmd.Args (3), M_OK, M_K);
-                  if not M_OK then
-                     Encode_Null (Session.Proto, Resp);
-                     return;
-                  end if;
-                  Struct_ZRank (Inst.Structures, T, Key, M_K, Found, Rnk, St);
-                  if St /= Status_OK then
-                     Encode_Status_Error (St, Resp);
-                  elsif Found then
-                     Encode_Integer (Integer_64 (Rnk), Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "GET") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for 'get' command", Resp);
-                  return;
-               elsif S_Kind /= Kind_None then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Found : Boolean;
-                  Val   : Value_Type;
-               begin
-                  Engine_Get (Inst.Shards (Shd), T, Key, Now_Ticks, Found, Val);
-                  if Found then
-                     Encode_Bulk_Value (Val, Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-                  Record_Read (Inst.Metrics, T, Owner_C, Found, Wire_Bytes, Resp.Len, Cost);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "SET") then
-               if Cmd.Argc not in 3 | 5 then
-                  Encode_Error ("ERR wrong number of arguments for 'set' command", Resp);
-                  return;
-               end if;
-               declare
-                  Val       : Value_Type;
-                  Exp_Ticks : Tick_Type := No_Expiration;
-                  St        : Op_Status;
-                  Did_Evict : Boolean;
-                  Rm_Struct : Boolean;
-               begin
-                  Arg_To_Value (Cmd.Args (3), Val);
-                  if Cmd.Argc = 5 then
-                     declare
-                        Opt_Val : Value_Type;
-                        Ok      : Boolean;
-                        Ttl_Num : Integer_64;
-                     begin
-                        Arg_To_Value (Cmd.Args (5), Opt_Val);
-                        Parse_Int64 (Opt_Val, Ok, Ttl_Num);
-                        if not Ok or else Ttl_Num <= 0 or else Ttl_Num > 315_360_000_000 then
-                           Encode_Error ("ERR invalid expire time in 'set' command", Resp);
-                           return;
-                        end if;
-                        if Arg_Equals_Upper (Cmd.Args (4), "EX") then
-                           if Unsigned_64'Last - Now_Ticks < Unsigned_64 (Ttl_Num) * 1000 then
-                              Exp_Ticks := Unsigned_64'Last;
-                           else
-                              Exp_Ticks := Now_Ticks + Unsigned_64 (Ttl_Num) * 1000;
-                           end if;
-                        elsif Arg_Equals_Upper (Cmd.Args (4), "PX") then
-                           if Unsigned_64'Last - Now_Ticks < Unsigned_64 (Ttl_Num) then
-                              Exp_Ticks := Unsigned_64'Last;
-                           else
-                              Exp_Ticks := Now_Ticks + Unsigned_64 (Ttl_Num);
-                           end if;
-                        else
-                           Encode_Error ("ERR syntax error", Resp);
-                           return;
-                        end if;
-                     end;
-                  end if;
-
-                  if S_Kind /= Kind_None then
-                     Struct_Del (Inst.Structures, Inst.Tenants, T, Key, Rm_Struct);
-                  end if;
-
-                  Engine_Set
-                    (Store     => Inst.Shards (Shd),
-                     Reg       => Inst.Tenants,
-                     Tenant    => T,
-                     Key       => Key,
-                     Val       => Val,
-                     Expire_At => Exp_Ticks,
-                     Status    => St,
-                     Did_Evict => Did_Evict);
-                  if St = Status_OK then
-                     Append_Primary_Log
-                       (Inst.Repl, T, ROp_Set, Key, Val, Exp_Ticks);
-                     Encode_Simple_String ("OK", Resp);
-                     Record_Write
-                       (Inst.Metrics, T, Owner_C,
-                        Inst.Tenants.Tenants (T).Charged_Slots,
-                        Did_Evict, Wire_Bytes, Resp.Len, Cost);
-                  else
-                     Record_Rejection (Inst.Metrics, T, False);
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "SETNX") then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for 'setnx' command", Resp);
-                  return;
-               elsif S_Kind /= Kind_None then
-                  Encode_Integer (0, Resp);
-                  return;
-               end if;
-               declare
-                  Val      : Value_Type;
-                  Inserted : Boolean;
-                  St       : Op_Status;
-               begin
-                  Arg_To_Value (Cmd.Args (3), Val);
-                  Engine_Set_NX
-                    (Inst.Shards (Shd), Inst.Tenants, T, Key, Val, Now_Ticks, Inserted, St);
-                  if St = Status_OK then
-                     if Inserted then
-                        Append_Primary_Log
-                          (Inst.Repl, T, ROp_Set, Key, Val, No_Expiration);
-                     end if;
-                     Encode_Integer ((if Inserted then 1 else 0), Resp);
-                     Record_Write
-                       (Inst.Metrics, T, Owner_C,
-                        Inst.Tenants.Tenants (T).Charged_Slots,
-                        False, Wire_Bytes, Resp.Len, Cost);
-                  else
-                     Record_Rejection (Inst.Metrics, T, False);
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "DEL") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for 'del' command", Resp);
-                  return;
-               end if;
-               declare
-                  Removed_S : Boolean;
-                  Removed_O : Boolean;
-                  Removed   : Boolean;
-               begin
-                  Engine_Del (Inst.Shards (Shd), Inst.Tenants, T, Key, Removed_S);
-                  Struct_Del (Inst.Structures, Inst.Tenants, T, Key, Removed_O);
-                  Removed := Removed_S or else Removed_O;
-                  if Removed then
-                     Append_Primary_Log
-                       (Inst.Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
-                  end if;
-                  Encode_Integer ((if Removed then 1 else 0), Resp);
-                  Record_Write
-                    (Inst.Metrics, T, Owner_C,
-                     Inst.Tenants.Tenants (T).Charged_Slots,
-                     False, Wire_Bytes, Resp.Len, Cost);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "GETDEL") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for 'getdel' command", Resp);
-                  return;
-               elsif S_Kind /= Kind_None then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Found : Boolean;
-                  Val   : Value_Type;
-               begin
-                  Engine_Get_Del (Inst.Shards (Shd), Inst.Tenants, T, Key, Now_Ticks, Found, Val);
-                  if Found then
-                     Append_Primary_Log
-                       (Inst.Repl, T, ROp_Del, Key, Empty_Value, No_Expiration);
-                     Encode_Bulk_Value (Val, Resp);
-                  else
-                     Encode_Null (Session.Proto, Resp);
-                  end if;
-                  Record_Write
-                    (Inst.Metrics, T, Owner_C,
-                     Inst.Tenants.Tenants (T).Charged_Slots,
-                     False, Wire_Bytes, Resp.Len, Cost);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "EXISTS") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for 'exists' command", Resp);
-                  return;
-               end if;
-               declare
-                  Ex : constant Boolean := Str_Ex or else (S_Kind /= Kind_None);
-               begin
-                  Encode_Integer ((if Ex then 1 else 0), Resp);
-                  Record_Read (Inst.Metrics, T, Owner_C, Ex, Wire_Bytes, Resp.Len, Cost);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "INCR")
-              or else Arg_Equals_Upper (Verb, "DECR")
-              or else Arg_Equals_Upper (Verb, "INCRBY")
-              or else Arg_Equals_Upper (Verb, "DECRBY")
-            then
-               if S_Kind /= Kind_None then
-                  Encode_Status_Error (Status_Wrong_Type, Resp);
-                  return;
-               end if;
-               declare
-                  Is_By     : constant Boolean :=
-                    Arg_Equals_Upper (Verb, "INCRBY")
-                    or else Arg_Equals_Upper (Verb, "DECRBY");
-                  Is_Neg    : constant Boolean :=
-                    Arg_Equals_Upper (Verb, "DECR")
-                    or else Arg_Equals_Upper (Verb, "DECRBY");
-                  Delta_Val : Integer_64 := 1;
-                  New_Val   : Integer_64;
-                  St        : Op_Status;
-               begin
-                  if (not Is_By and then Cmd.Argc /= 2)
-                    or else (Is_By and then Cmd.Argc /= 3)
-                  then
-                     Encode_Error ("ERR wrong number of arguments", Resp);
-                     return;
-                  end if;
-
-                  if Is_By then
-                     declare
-                        Arg_V : Value_Type;
-                        Ok    : Boolean;
-                        Raw_D : Integer_64;
-                     begin
-                        Arg_To_Value (Cmd.Args (3), Arg_V);
-                        Parse_Int64 (Arg_V, Ok, Raw_D);
-                        if not Ok then
-                           Encode_Status_Error (Status_Not_Integer, Resp);
-                           return;
-                        end if;
-                        if Is_Neg then
-                           if Raw_D = Integer_64'First then
-                              Encode_Status_Error (Status_Numeric_Overflow, Resp);
-                              return;
-                           end if;
-                           Delta_Val := -Raw_D;
-                        else
-                           Delta_Val := Raw_D;
-                        end if;
-                     end;
-                  elsif Is_Neg then
-                     Delta_Val := -1;
-                  end if;
-
-                  Engine_Incr_By
-                    (Inst.Shards (Shd), Inst.Tenants, T, Key, Delta_Val,
-                     Now_Ticks, New_Val, St);
-                  if St = Status_OK then
-                     declare
-                        Fmt_V : Value_Type;
-                     begin
-                        Format_Int64 (New_Val, Fmt_V);
-                        Append_Primary_Log
-                          (Inst.Repl, T, ROp_Set, Key, Fmt_V, No_Expiration);
-                     end;
-                     Encode_Integer (New_Val, Resp);
-                     Record_Write
-                       (Inst.Metrics, T, Owner_C,
-                        Inst.Tenants.Tenants (T).Charged_Slots,
-                        False, Wire_Bytes, Resp.Len, Cost);
-                  else
-                     Encode_Status_Error (St, Resp);
-                  end if;
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "EXPIRE")
-              or else Arg_Equals_Upper (Verb, "PEXPIRE")
-            then
-               if Cmd.Argc /= 3 then
-                  Encode_Error ("ERR wrong number of arguments for expire command", Resp);
-                  return;
-               end if;
-               declare
-                  Is_Ms   : constant Boolean := Arg_Equals_Upper (Verb, "PEXPIRE");
-                  Arg_V   : Value_Type;
-                  Ok      : Boolean;
-                  Dur_Num : Integer_64;
-                  Deadln  : Tick_Type;
-                  Updated : Boolean;
-               begin
-                  Arg_To_Value (Cmd.Args (3), Arg_V);
-                  Parse_Int64 (Arg_V, Ok, Dur_Num);
-                  if not Ok or else Dur_Num > 315_360_000_000 then
-                     Encode_Status_Error (Status_Not_Integer, Resp);
-                     return;
-                  end if;
-                  if Dur_Num <= 0 then
-                     Deadln := (if Now_Ticks = 0 then 1 else Now_Ticks);
-                     if Now_Ticks = 0 then
-                        declare
-                           Was_Rm : Boolean;
-                        begin
-                           if Engine_Exists (Inst.Shards (Shd), T, Key, Now_Ticks) then
-                              Engine_Del (Inst.Shards (Shd), Inst.Tenants, T, Key, Was_Rm);
-                              Encode_Integer (1, Resp);
-                           else
-                              Encode_Integer (0, Resp);
-                           end if;
-                           return;
-                        end;
-                     end if;
-                  else
-                     declare
-                        Add_Ms : constant Unsigned_64 :=
-                          (if Is_Ms then Unsigned_64 (Dur_Num)
-                           else Unsigned_64 (Dur_Num) * 1000);
-                     begin
-                        if Unsigned_64'Last - Now_Ticks < Add_Ms then
-                           Deadln := Unsigned_64'Last;
-                        else
-                           Deadln := Now_Ticks + Add_Ms;
-                        end if;
-                        if Deadln = No_Expiration then
-                           Deadln := 1;
-                        end if;
-                     end;
-                  end if;
-
-                  Engine_Set_Expire
-                    (Inst.Shards (Shd), Inst.Tenants, T, Key, Now_Ticks, Deadln, Updated);
-                  Encode_Integer ((if Updated then 1 else 0), Resp);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "TTL")
-              or else Arg_Equals_Upper (Verb, "PTTL")
-            then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for ttl command", Resp);
-                  return;
-               end if;
-               declare
-                  Pttl_Ms : constant Integer_64 :=
-                    (if S_Kind /= Kind_None then -1
-                     else Engine_PTTL (Inst.Shards (Shd), T, Key, Now_Ticks));
-               begin
-                  if Arg_Equals_Upper (Verb, "PTTL") or else Pttl_Ms < 0 then
-                     Encode_Integer (Pttl_Ms, Resp);
-                  else
-                     Encode_Integer
-                       (Pttl_Ms / 1000 + (if Pttl_Ms mod 1000 >= 500 then 1 else 0),
-                        Resp);
-                  end if;
-                  Record_Read (Inst.Metrics, T, Owner_C, Pttl_Ms >= -1, Wire_Bytes, Resp.Len, Cost);
-               end;
-
-            elsif Arg_Equals_Upper (Verb, "PERSIST") then
-               if Cmd.Argc /= 2 then
-                  Encode_Error ("ERR wrong number of arguments for 'persist' command", Resp);
-                  return;
-               end if;
-               declare
-                  Persisted : Boolean;
-               begin
-                  Engine_Persist
-                    (Inst.Shards (Shd), Inst.Tenants, T, Key, Now_Ticks, Persisted);
-                  Encode_Integer ((if Persisted then 1 else 0), Resp);
-               end;
-
-            else
-               Inst.Metrics.Protocol_Errs :=
-                 (if Inst.Metrics.Protocol_Errs < Unsigned_64'Last
-                  then Inst.Metrics.Protocol_Errs + 1
-                  else Unsigned_64'Last);
-               Encode_Error ("ERR unknown or unsupported command in NakedKV", Resp);
             end if;
+
+            declare
+               Struct_Handled : Boolean;
+            begin
+               Exec_Structured_Key_Command
+                 (Structures => Inst.Structures,
+                  Tenants    => Inst.Tenants,
+                  Proto      => Session.Proto,
+                  T          => T,
+                  Key        => Key,
+                  Str_Ex     => Str_Ex,
+                  Cmd        => Cmd,
+                  Handled    => Struct_Handled,
+                  Resp       => Resp);
+               if not Struct_Handled then
+                  Exec_String_Key_Command
+                    (Shard      => Inst.Shards (Shd),
+                     Structures => Inst.Structures,
+                     Tenants    => Inst.Tenants,
+                     Repl       => Inst.Repl,
+                     Metrics    => Inst.Metrics,
+                     Proto      => Session.Proto,
+                     T          => T,
+                     Key        => Key,
+                     Owner_C    => Owner_C,
+                     S_Kind     => S_Kind,
+                     Str_Ex     => Str_Ex,
+                     Cmd        => Cmd,
+                     Now_Ticks  => Now_Ticks,
+                     Wire_Bytes => Wire_Bytes,
+                     Cost       => Cost,
+                     Resp       => Resp);
+               end if;
+            end;
          end;
       end;
    end Execute_Core_Command;

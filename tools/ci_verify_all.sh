@@ -3,7 +3,7 @@
 # NakedKV Mandatory CI Quality Gates (Section 34, Milestones M0..M15)
 # Executes all 11 mandatory quality gates:
 #   1. Minimal x86_64-elf Bare-Metal Zero-Footprint Runtime Build & Check (M0)
-#   2. 17-Unit SPARK Formal Verification via GNATprove (2,267/2,267 VCs, 0 Unproved)
+#   2. 17-Unit SPARK Formal Verification via GNATprove (2,283/2,283 VCs, 0 Unproved)
 #   3. System-Level TLA+ Model Checking via TLC (4 Specs: HA, MultiKey, Shard, Tenant)
 #   4. Host Unit, RESP3, Structures, Pub/Sub, Property & Fuzz Suite (12,548 checks)
 #   5. Differential RESP2 & RESP3 Behavioral Verification vs Real Redis (86/86)

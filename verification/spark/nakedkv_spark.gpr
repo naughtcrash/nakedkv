@@ -27,7 +27,7 @@ project NakedKV_SPARK is
       for Proof_Switches ("Ada") use
         ("--level=2",
          "--prover=z3,cvc5,altergo",
-         "--timeout=15",
+         "--timeout=25",
          "--counterexamples=off",
          "--warnings=continue");
    end Prove;

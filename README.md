@@ -15,7 +15,7 @@
 
 **NakedKV** is a Redis-compatible (`RESP2` and `RESP3`), formally verified, multicore, multi-tenant, high-availability in-memory database appliance implemented in **SPARK 2014 (Ada 2022)** and minimal **x86-64** hardware runtime code. It boots directly on x86-64 hardware (via Multiboot2 / UEFI) in 64-bit Ring-0 Long Mode **without Linux, Windows, BSD, POSIX, containers, or a required hypervisor**.
 
-To enable scientifically valid performance and correctness comparisons (Sections 4 & 28), **the exact same 17 formally verified `SPARK_Mode => On` core packages** (`2,267 / 2,267` VCs proved, `0` unproved, plus pure freestanding `SPARKNaCl 4.0.1` cryptography) compile verbatim for:
+To enable scientifically valid performance and correctness comparisons (Sections 4 & 28), **the exact same 17 formally verified `SPARK_Mode => On` core packages** (`2,283 / 2,283` VCs proved, `0` unproved, plus pure freestanding `SPARKNaCl 4.0.1` cryptography) compile verbatim for:
 1. **Bare-Metal `x86_64-elf` (`boot/build/nakedkv.iso` & `nakedkv_node2.iso`, `202 KiB` Ed25519-signed `nakedkv.elf`):** Direct Ring-0 hardware/QEMU execution with fine-grained 4 KiB `W^X` page tables (`IA32_EFER.NXE` + `CR0.WP`), unmapped NULL & stack guard pages, ACPI `MADT` (SMP) + `SRAT` (Multi-NUMA) + `DMAR` (Intel VT-d IOMMU) discovery, IB700 hardware watchdog, 16550A Serial UART (`COM1`), physical-class **Intel `e1000` Gigabit Ethernet (`8254x`/`82574L`)** MMIO DMA + **PCI `VirtIO-Net`** DMA drivers, custom ARP/IPv4/ICMP/TCP stack (with RTO retransmission & idle timeout sweep) across **`:6379`** (`RESP2`/`RESP3`), **`:6380`** (Ed25519-Signed Cloud Management, Signed Updates, HA & Migration), and **`:6381`** (X25519 + Ed25519 + HKDF-SHA256 + RFC 8439 `ChaCha20-Poly1305` AEAD encrypted `RESP2`/`RESP3`), and native Local APIC `INIT-SIPI-SIPI` multicore Application Processor (AP) workers.
 2. **Host Test, Scientific Benchmark & Differential Oracle Targets (`tests/`, `benchmarks/`):** Native host execution (`Experiment E2`, `1–8` core `Arch A–D`, `101`-tenant noisy-neighbor suite) verified byte-for-byte (`86 / 86` checks) against real `redis-server 8.10.2` (`Experiment E0`) and `redis-cli`.
 
@@ -67,7 +67,7 @@ NakedKV/
 ├── management/           # Ed25519-signed remote provisioning, VERIFYUPDATE, HA failover & live migration API (SPARK)
 ├── control-plane/        # Reference workflow demo + 2-node bare-metal M15 cloud provider pilot controller
 ├── metrics/              # Saturating per-tenant & per-core observability/billing counters (SPARK)
-├── verification/spark/   # GNATprove project & 17-unit formal verification config (2,267/2,267 VCs proved)
+├── verification/spark/   # GNATprove project & 17-unit formal verification config (2,283/2,283 VCs proved)
 ├── verification/tla/     # 4 TLA+ specs (TenantIsolation, ShardOwnership, MultiKeyTransactions, ReplicationFailover)
 ├── tests/                # 12,548 host assertions, signed-mgmt/AEAD CLI, fuzzer & 86/86 Redis RESP2/RESP3 diff suite
 ├── benchmarks/           # Direct engine, E0-vs-E2 TCP, and 1-8 core Arch A-D + 101-tenant scientific suite

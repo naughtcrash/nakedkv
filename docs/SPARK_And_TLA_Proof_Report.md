@@ -8,20 +8,20 @@ Per Sections 18, 19, 20, 34, and 36, this report documents the exact machine-che
 
 - **Project File:** `verification/spark/nakedkv_spark.gpr` (verified against `SPARKNaCl 4.0.1` contracts via `sparknacl_extern.gpr`)
 - **Provers Used:** Z3 `4.13.0`, cvc5 `1.1.2`, Alt-Ergo `2.4.0` (`--level=2`)
-- **Units Analyzed:** **`17`** (**`222` out of `222`** subprograms and packages analyzed, 100% `SPARK_Mode => On`)
+- **Units Analyzed:** **`17`** (**`227` out of `227`** subprograms and packages analyzed, 100% `SPARK_Mode => On`)
 - **`pragma Assume` Count:** **`0`**
 - **Suppressed / Justified Proof Failures (`pragma Annotate`):** **`0`**
 - **Unproved Verification Conditions:** **`0`**
 
 | Proof Category | Total Obligations | Flow Analysis | SMT Provers (Z3 / cvc5 / Alt-Ergo) | Justified | Unproved |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Initialization | `480` | `480` | `0` | `0` | **`0`** |
-| Non-Aliasing | `37` | `37` | `0` | `0` | **`0`** |
-| Run-time Checks (bounds, overflow, range, division) | `875` | `0` | `875` (Z3 96%, cvc5 3%, Trivial 1%, Alt-Ergo 1%) | `0` | **`0`** |
-| Assertions & Loop Invariants | `143` | `0` | `143` (Z3 87%, Trivial 8%, cvc5 5%, Alt-Ergo 1%) | `0` | **`0`** |
-| Functional Contracts (`Pre`/`Post`/`Subprogram_Variant`) | `671` | `0` | `671` (Z3 87%, Trivial 7%, cvc5 5%, Alt-Ergo <1%) | `0` | **`0`** |
+| Initialization | `490` | `490` | `0` | `0` | **`0`** |
+| Non-Aliasing | `30` | `30` | `0` | `0` | **`0`** |
+| Run-time Checks (bounds, overflow, range, division) | `875` | `0` | `875` (Z3 97%, cvc5 2%, Trivial 1%, Alt-Ergo 1%) | `0` | **`0`** |
+| Assertions & Loop Invariants | `143` | `0` | `143` (Z3 89%, Trivial 8%, cvc5 3%) | `0` | **`0`** |
+| Functional Contracts (`Pre`/`Post`/`Subprogram_Variant`) | `684` | `0` | `684` (Z3 88%, Trivial 7%, cvc5 5%) | `0` | **`0`** |
 | Termination (`Always_Terminates` / `Loop_Variant`) | `61` | `59` | `2` (Z3 100%) | `0` | **`0`** |
-| **Total** | **`2,267`** | **`576` (25%)** | **`1,691` (75%)** | **`0`** | **`0`** |
+| **Total** | **`2,283`** | **`579` (25%)** | **`1,704` (75%)** | **`0`** | **`0`** |
 
 ---
 

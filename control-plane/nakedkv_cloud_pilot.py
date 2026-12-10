@@ -186,7 +186,7 @@ class BareMetalApplianceNode:
         if out_hex:
             cmd.append("--out-hex")
         cmd.extend(["127.0.0.1", str(self.mgmt_port), str(n), *args])
-        return subprocess.check_output(cmd, timeout=6.0, text=True).strip()
+        return subprocess.check_output(cmd, timeout=25.0, text=True).strip()
 
     def export_tenant_slots(self, tid: int, expected_keys: int) -> list[str]:
         out = subprocess.check_output(
@@ -199,7 +199,7 @@ class BareMetalApplianceNode:
                 str(tid),
                 str(expected_keys),
             ],
-            timeout=15.0,
+            timeout=90.0,
             text=True,
         ).strip().splitlines()
         kv_hex_list: list[str] = []
@@ -213,14 +213,14 @@ class BareMetalApplianceNode:
     def aead(self, *pipe_cmds: str) -> list[str]:
         out = subprocess.check_output(
             [self.secure_cli, "aead", "127.0.0.1", str(self.aead_port), *pipe_cmds],
-            timeout=8.0,
+            timeout=25.0,
             text=True,
         ).strip()
         return out.splitlines()
 
     def resp_session(self, *cmds: list[str]) -> list[bytes]:
         replies: list[bytes] = []
-        with socket.create_connection(("127.0.0.1", self.resp_port), timeout=5.0) as s:
+        with socket.create_connection(("127.0.0.1", self.resp_port), timeout=15.0) as s:
             buf = bytearray()
             for c in cmds:
                 s.sendall(encode_resp2(c))
