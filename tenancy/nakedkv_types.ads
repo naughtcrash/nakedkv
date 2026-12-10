@@ -9,7 +9,10 @@ with Interfaces; use Interfaces;
 package NakedKV_Types is
    pragma Pure;
 
-   NakedKV_Version_String : constant String := "0.1.0-M0..M7";
+   NakedKV_Version_String : constant String := "0.3.0-M0..M15";
+
+   --  Wire Protocol Version (Section 3: RESP2 followed by RESP3)
+   type Resp_Proto_Ver is (Proto_RESP2, Proto_RESP3);
 
    --  Binary-safe byte primitives
    subtype Byte is Unsigned_8;
@@ -91,6 +94,7 @@ package NakedKV_Types is
       Status_Numeric_Overflow,
       Status_Invalid_Argument,
       Status_Queue_Full,
+      Status_Wrong_Type,
       Status_Unsupported_Command);
 
    --  Zeroization Verification Predicates

@@ -855,6 +855,126 @@ procedure Test_NakedKV_Suite is
       Put_Line ("[PASS] M13 HA Replication/Fencing/Failover & M14 Cross-Node Sharding/Migration");
    end Test_M13_HA_And_M14_Distributed;
 
+   ---------------------------------------------------------------------------
+   --  9. RESP3, Atomic MSET/MGET, Structures, MULTI/EXEC, PubSub & Updates --
+   ---------------------------------------------------------------------------
+   procedure Test_Wave2_RESP3_Structures_Txns_PubSub_Updates is
+      St        : Op_Status;
+      S1, S2    : Session_Context := Unauthenticated_Session;
+      Resp      : Encoded_Response;
+      Prov_Seed : constant Bytes_32_Array := (1 => 16#77#, 32 => 16#99#, others => 16#33#);
+      Prov_PK   : Bytes_32_Array;
+      Img_Hash  : Bytes_32_Array;
+      Man_Buf   : Bytes_104_Array;
+      Pay_Upd   : Byte_Array (1 .. 140) := (others => 0);
+      Frame_Buf : Byte_Array (1 .. Max_Signed_Frame_Len);
+      Frame_Len : Natural;
+   begin
+      Bootstrap_Cluster;
+      Derive_Ed25519_Public_Key (Prov_Seed, Prov_PK);
+      Install_Provider_Ed25519_Public_Key (Inst.Auth, Prov_PK);
+
+      --  Tenant 1: strict 3-slot quota (No_Eviction) to prove MSET all-or-nothing atomicity!
+      Provision_Tenant_Atomic
+        (Inst, Mgmt, Prov_Sess, 901, 1, 3, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro1"), To_Bytes ("rw1"), To_Bytes ("adm1"), St);
+      Provision_Tenant_Atomic
+        (Inst, Mgmt, Prov_Sess, 902, 2, 16, Mode_A_Shared, Policy_No_Eviction,
+         To_Bytes ("ro2"), To_Bytes ("rw2"), To_Bytes ("adm2"), St);
+
+      S1.Conn_ID := 1;
+      S2.Conn_ID := 2;
+      Run_Inline (Inst, S1, "AUTH 1 rw1", 1000, Resp);
+      Run_Inline (Inst, S2, "AUTH 2 rw2", 1000, Resp);
+
+      --  1. Atomic Cross-Shard MSET All-or-Nothing Quota Guard:
+      --     Insert 2 keys via MSET (charged = 2 / 3), then attempt 2 new keys via MSET ->
+      --     MUST fail with -OOM and leave BOTH new keys unwritten (charged stays 2)!
+      Run_Inline (Inst, S1, "MSET ak1 v1 ak2 v2", 1000, Resp);
+      Check (Resp_To_String (Resp) = "+OK" & ASCII.CR & ASCII.LF
+             and then Inst.Tenants.Tenants (1).Charged_Slots = 2,
+             "MSET 2 keys within 3-slot quota");
+      Run_Inline (Inst, S1, "MSET ak3 v3 ak4 v4", 1000, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('-')
+             and then Inst.Tenants.Tenants (1).Charged_Slots = 2,
+             "Over-quota MSET rejected atomically with ZERO partial writes");
+      Run_Inline (Inst, S1, "EXISTS ak3", 1000, Resp);
+      Check (Resp_To_String (Resp) = ":0" & ASCII.CR & ASCII.LF, "ak3 untouched on atomic MSET OOM");
+
+      --  2. Structured Data Types + -WRONGTYPE + Quota & Zeroization
+      Run_Inline (Inst, S2, "HSET prof:1 city Tokyo", 1000, Resp);
+      Check (Resp_To_String (Resp) = ":1" & ASCII.CR & ASCII.LF, "HSET new field -> 1");
+      --  GET on Hash key must return -WRONGTYPE
+      Run_Inline (Inst, S2, "GET prof:1", 1000, Resp);
+      Check (Resp.Len >= 10 and then Resp_To_String (Resp)(1 .. 10) = "-WRONGTYPE",
+             "GET against Hash returns -WRONGTYPE");
+      Run_Inline (Inst, S2, "LPUSH q:1 first", 1000, Resp);
+      Run_Inline (Inst, S2, "LPUSH q:1 second", 1000, Resp);
+      Run_Inline (Inst, S2, "LPOP q:1", 1000, Resp);
+      Check (Resp_To_String (Resp) = "$6" & ASCII.CR & ASCII.LF & "second" & ASCII.CR & ASCII.LF,
+             "LPUSH/LPOP LIFO order");
+      Run_Inline (Inst, S2, "SADD set:1 m1", 1000, Resp);
+      Run_Inline (Inst, S2, "ZADD z:1 42 player1", 1000, Resp);
+      Run_Inline (Inst, S2, "ZSCORE z:1 player1", 1000, Resp);
+      Check (Resp_To_String (Resp) = "$2" & ASCII.CR & ASCII.LF & "42" & ASCII.CR & ASCII.LF,
+             "ZADD/ZSCORE");
+
+      --  3. Session Transactions (MULTI / EXEC / DISCARD) & RESP3 (HELLO 3)
+      Run_Inline (Inst, S2, "MULTI", 1000, Resp);
+      Run_Inline (Inst, S2, "SET tx:a hello", 1000, Resp);
+      Check (Resp_To_String (Resp) = "+QUEUED" & ASCII.CR & ASCII.LF, "MULTI queues command");
+      Run_Inline (Inst, S2, "DISCARD", 1000, Resp);
+      Run_Inline (Inst, S2, "HELLO 3", 1000, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('%') and then S2.Proto = Proto_RESP3,
+             "HELLO 3 switches session to RESP3 map mode");
+      Run_Inline (Inst, S2, "GET tx:a", 1000, Resp);
+      Check (Resp_To_String (Resp) = "_" & ASCII.CR & ASCII.LF,
+             "DISCARD left zero state and RESP3 returned '_' Null");
+
+      --  4. Cross-Tenant Pub/Sub Non-Interference
+      Run_Inline (Inst, S1, "SUBSCRIBE alerts", 1000, Resp);
+      Run_Inline (Inst, S2, "SUBSCRIBE alerts", 1000, Resp);
+      Run_Inline (Inst, S1, "PUBLISH alerts Tenant1Confidential", 1000, Resp);
+      Check (Resp_To_String (Resp) = ":1" & ASCII.CR & ASCII.LF,
+             "PUBLISH reaches ONLY 1 subscriber (same tenant)");
+      Run_Inline (Inst, S2, "POLLSUB", 1000, Resp);
+      Check (Resp_To_String (Resp) = "_" & ASCII.CR & ASCII.LF,
+             "Tenant 2 strictly isolated from Tenant 1 Pub/Sub channel 'alerts'");
+      Run_Inline (Inst, S1, "POLLSUB", 1000, Resp);
+      Check (Resp.Bytes (1) = Character'Pos ('*'),
+             "Tenant 1 receives its published message");
+
+      --  5. Ed25519 Signed Software Update Manifest Verification & Anti-Rollback
+      Compute_SHA256 (To_Bytes ("NakedKV-ELF64-Firmware-v2"), Img_Hash);
+      Sign_Software_Update_Manifest (Prov_Seed, 2, Img_Hash, Man_Buf);
+      declare
+         Hdr : constant Byte_Array :=
+           To_Bytes ("*2" & ASCII.CR & ASCII.LF &
+                     "$12" & ASCII.CR & ASCII.LF & "VERIFYUPDATE" & ASCII.CR & ASCII.LF &
+                     "$104" & ASCII.CR & ASCII.LF);
+         Trl : constant Byte_Array := To_Bytes (ASCII.CR & ASCII.LF);
+         Tot : constant Natural    := Hdr'Length + 104 + Trl'Length;
+      begin
+         Pay_Upd (1 .. Hdr'Length) := Hdr;
+         Pay_Upd (Hdr'Length + 1 .. Hdr'Length + 104) := Man_Buf;
+         Pay_Upd (Hdr'Length + 105 .. Tot) := Trl;
+
+         Sign_Management_Request (Prov_Seed, 10, Pay_Upd (1 .. Tot), Frame_Buf, Frame_Len);
+         Execute_Signed_Management_Frame (Inst, Mgmt, Frame_Buf (1 .. Frame_Len), Resp);
+         Check (Resp_To_String (Resp) = ":2" & ASCII.CR & ASCII.LF
+                and then Mgmt.Installed_Image_Seq = 2,
+                "Valid Ed25519-signed software update manifest v2 accepted");
+
+         --  Rollback attempt (re-installing seq=2 when Installed_Image_Seq=2) -> REJECTED!
+         Sign_Management_Request (Prov_Seed, 11, Pay_Upd (1 .. Tot), Frame_Buf, Frame_Len);
+         Execute_Signed_Management_Frame (Inst, Mgmt, Frame_Buf (1 .. Frame_Len), Resp);
+         Check (Resp.Bytes (1) = Character'Pos ('-'),
+                "Anti-rollback rejects same/older software build sequence");
+      end;
+
+      Put_Line ("[PASS] RESP3, Atomic MSET/MGET, Structures, MULTI/EXEC, Pub/Sub Isolation & Signed Updates");
+   end Test_Wave2_RESP3_Structures_Txns_PubSub_Updates;
+
 begin
    Put_Line ("=== NakedKV Host Verification & Isolation Test Suite ===");
    Test_Namespace_And_Binary_Safety;
@@ -865,5 +985,6 @@ begin
    Test_M8_Resource_Isolation;
    Test_M9_M10_Crypto_And_Security;
    Test_M13_HA_And_M14_Distributed;
+   Test_Wave2_RESP3_Structures_Txns_PubSub_Updates;
    Put_Line ("=== ALL HOST TESTS PASSED (" & Natural'Image (Tests_Passed) & " assertions verified) ===");
 end Test_NakedKV_Suite;

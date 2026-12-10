@@ -50,14 +50,51 @@ package NakedKV_Auth is
       Provider_Ed25519_PK  : Bytes_32_Array    := (others => 0);
    end record;
 
-   --  Immutable Connection Authentication Context (Section 8 & 16)
+   --  Per-Connection MULTI/EXEC/DISCARD Bounded Transaction Queue (Section 12)
+   Max_Txn_Queue_Depth : constant := 4;
+   Max_Txn_Cmd_Args    : constant := 6;
+
+   subtype Txn_Count_Type is Natural  range 0 .. Max_Txn_Queue_Depth;
+   subtype Txn_Slot_Index is Positive range 1 .. Max_Txn_Queue_Depth;
+   subtype Txn_Arg_Count  is Natural  range 0 .. Max_Txn_Cmd_Args;
+   subtype Txn_Arg_Index  is Positive range 1 .. Max_Txn_Cmd_Args;
+
+   type Txn_Arg_Slot is record
+      Bytes : Key_Buffer   := (others => 0);
+      Len   : Key_Len_Type := 0;
+   end record;
+
+   Zero_Txn_Arg : constant Txn_Arg_Slot :=
+     (Bytes => (others => 0), Len => 0);
+
+   type Txn_Arg_Array is array (Txn_Arg_Index) of Txn_Arg_Slot;
+
+   type Queued_Txn_Cmd is record
+      Argc : Txn_Arg_Count := 0;
+      Args : Txn_Arg_Array := (others => (Bytes => (others => 0), Len => 0));
+   end record;
+
+   Zero_Txn_Cmd : constant Queued_Txn_Cmd :=
+     (Argc => 0, Args => (others => (Bytes => (others => 0), Len => 0)));
+
+   type Queued_Txn_Array is array (Txn_Slot_Index) of Queued_Txn_Cmd;
+
+   Empty_Txn_Queue : constant Queued_Txn_Array :=
+     (others => (Argc => 0, Args => (others => (Bytes => (others => 0), Len => 0))));
+
+   --  Immutable Connection Authentication & Protocol/Transaction Context
    type Session_Context is record
-      Authenticated : Boolean       := False;
-      Tenant        : Opt_Tenant_ID := No_Tenant;
-      Epoch         : Epoch_Type    := 0;
-      Cred_Gen      : Cred_Gen_Type := 0;
-      Role          : Role_Type     := Role_None;
-      Expires_At    : Tick_Type     := No_Expiration;
+      Authenticated : Boolean          := False;
+      Tenant        : Opt_Tenant_ID    := No_Tenant;
+      Epoch         : Epoch_Type       := 0;
+      Cred_Gen      : Cred_Gen_Type    := 0;
+      Role          : Role_Type        := Role_None;
+      Expires_At    : Tick_Type        := No_Expiration;
+      Proto         : Resp_Proto_Ver   := Proto_RESP2;
+      Conn_ID       : Natural          := 0;
+      In_Multi      : Boolean          := False;
+      Txn_Count     : Txn_Count_Type   := 0;
+      Txn_Cmds      : Queued_Txn_Array := (others => (others => <>));
    end record;
 
    Unauthenticated_Session : constant Session_Context :=
@@ -66,7 +103,12 @@ package NakedKV_Auth is
       Epoch         => 0,
       Cred_Gen      => 0,
       Role          => Role_None,
-      Expires_At    => No_Expiration);
+      Expires_At    => No_Expiration,
+      Proto         => Proto_RESP2,
+      Conn_ID       => 0,
+      In_Multi      => False,
+      Txn_Count     => 0,
+      Txn_Cmds      => (others => (Argc => 0, Args => (others => (Bytes => (others => 0), Len => 0)))));
 
    procedure Install_Provider_Credential
      (Mgr    : in out Auth_Manager;

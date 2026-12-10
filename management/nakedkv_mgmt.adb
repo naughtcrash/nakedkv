@@ -1,6 +1,5 @@
 pragma SPARK_Mode (On);
 
-with NakedKV_Crypto;      use NakedKV_Crypto;
 with NakedKV_Engine;      use NakedKV_Engine;
 with NakedKV_Metrics;     use NakedKV_Metrics;
 with NakedKV_Sharding;    use NakedKV_Sharding;
@@ -127,6 +126,9 @@ package body NakedKV_Mgmt is
          Purge_Tenant_Shard (Inst.Shards (S), Inst.Tenants, T, Purged);
       end loop;
 
+      Purge_Tenant_Structures (Inst.Structures, Inst.Tenants, T, Purged);
+      PubSub_Purge_Tenant (Inst.PubSub, T);
+
       while Inst.Tenants.Tenants (T).Charged_Slots > 0 loop
          pragma Loop_Variant (Decreases => Inst.Tenants.Tenants (T).Charged_Slots);
          pragma Loop_Invariant
@@ -137,6 +139,12 @@ package body NakedKV_Mgmt is
                         (for all I in Slot_Index =>
                            not (Inst.Shards (S).Slots (I).Occupied
                                 and then Inst.Shards (S).Slots (I).Owner = T)))
+            and then (for all K in Struct_Index =>
+                        not (Inst.Structures.Objs (K).Occupied
+                             and then Inst.Structures.Objs (K).Owner = T))
+            and then (for all P in PubSub_Index =>
+                        not (Inst.PubSub.Subs (P).Active
+                             and then Inst.PubSub.Subs (P).Tenant = T))
             and then (for all Other in Tenant_ID =>
                         (if Other /= T then
                            Inst.Tenants.Tenants (Other) = Old_Tenants (Other))));
@@ -241,7 +249,12 @@ package body NakedKV_Mgmt is
          Epoch         => 0,
          Cred_Gen      => 0,
          Role          => Role_Provider_Admin,
-         Expires_At    => No_Expiration);
+         Expires_At    => No_Expiration,
+         Proto         => Proto_RESP2,
+         Conn_ID       => 0,
+         In_Multi      => False,
+         Txn_Count     => 0,
+         Txn_Cmds      => Empty_Txn_Queue);
    begin
       Verify_Signed_Management_Request
         (Provider_PK  => Inst.Auth.Provider_Ed25519_PK,
@@ -587,6 +600,7 @@ package body NakedKV_Mgmt is
                                     pragma Loop_Invariant (Instance_Well_Formed (Inst));
                                     Purge_Tenant_Shard (Inst.Shards (S), Inst.Tenants, T, Prg);
                                  end loop;
+                                 Purge_Tenant_Structures (Inst.Structures, Inst.Tenants, T, Prg);
                               end if;
                               Encode_Simple_String ("OK", Resp);
                            end;
@@ -758,6 +772,9 @@ package body NakedKV_Mgmt is
                         Purge_Tenant_Shard
                           (Inst.Shards (S), Inst.Tenants, Tenant_ID (TN), Purged);
                      end loop;
+                     Purge_Tenant_Structures
+                       (Inst.Structures, Inst.Tenants, Tenant_ID (TN), Purged);
+                     PubSub_Purge_Tenant (Inst.PubSub, Tenant_ID (TN));
                   end if;
                end if;
                if Ok_Op then
@@ -767,6 +784,37 @@ package body NakedKV_Mgmt is
                   Encode_Error ("ERR MIGCOMPLETE rejected", Resp);
                end if;
             end;
+
+         --  M10 / Section 17 & 21 Signed Software Update Verification:
+         --    VERIFYUPDATE <104B_binary_manifest>
+         elsif Arg_Equals_Upper (Verb, "VERIFYUPDATE") and then Cmd.Argc = 2 then
+            if Cmd.Args (2).Len /= Update_Manifest_Len then
+               Encode_Error ("ERR Update manifest must be 104 bytes", Resp);
+            else
+               declare
+                  M_In    : constant Bytes_104_Array :=
+                    Cmd.Args (2).Bytes (1 .. Update_Manifest_Len);
+                  Img_H   : Bytes_32_Array;
+                  Upd_OK  : Boolean;
+               begin
+                  Verify_Signed_Update_Manifest
+                    (Provider_PK    => Inst.Auth.Provider_Ed25519_PK,
+                     Installed_Seq  => Mgmt.Installed_Image_Seq,
+                     Manifest_In    => M_In,
+                     Image_Hash_Out => Img_H,
+                     Verified_OK    => Upd_OK);
+                  if Upd_OK then
+                     Mgmt.Installed_Image_SHA256 := Img_H;
+                     Bump_Version (Mgmt, Mgmt.Last_Signed_Nonce);
+                     Encode_Integer
+                       (Integer_64 (Mgmt.Installed_Image_Seq and 16#7FFF_FFFF#), Resp);
+                  else
+                     Encode_Error
+                       ("NOAUTH Invalid Ed25519 update signature or rollback build sequence",
+                        Resp);
+                  end if;
+               end;
+            end if;
 
          else
             Encode_Error ("ERR Unknown signed management command", Resp);

@@ -32,8 +32,11 @@ package NakedKV_Crypto is
 
    AEAD_Tag_Len          : constant := 16;
    AEAD_Len_Hdr_Bytes    : constant := 2;
-   Max_AEAD_Plain_Len    : constant := 512;
+   Max_AEAD_Plain_Len    : constant := 1024;
    Max_AEAD_Wire_Len     : constant := AEAD_Len_Hdr_Bytes + Max_AEAD_Plain_Len + AEAD_Tag_Len;
+
+   Update_Manifest_Len   : constant := 104; --  64B Ed25519 Sig + 8B Build Seq + 32B ELF SHA-256
+   subtype Bytes_104_Array is Byte_Array (1 .. Update_Manifest_Len);
 
    type AEAD_Channel_Context is record
       Established : Boolean        := False;
@@ -109,6 +112,33 @@ package NakedKV_Crypto is
                      Payload_Len = 0
                      and then Last_Nonce = Last_Nonce'Old
                      and then (for all I in Payload_Out'Range => Payload_Out (I) = 0));
+
+   --  Compute SHA-256 over bounded byte buffer (for signed image/update manifests)
+   procedure Compute_SHA256
+     (Data       : Byte_Array;
+      Digest_Out : out Bytes_32_Array)
+     with Pre => Data'Length in 1 .. 1_048_576;
+
+   --  Create 104B Ed25519-Signed Software/Appliance Update Manifest (Sections 5, 17, 21):
+   --    [64B Ed25519 Sig || 8B BE Build_Version_Seq || 32B ELF_Image_SHA256]
+   procedure Sign_Software_Update_Manifest
+     (Provider_Seed : Bytes_32_Array;
+      Build_Seq     : Unsigned_64;
+      Image_SHA256  : Bytes_32_Array;
+      Manifest_Out  : out Bytes_104_Array);
+
+   --  Verify 104B Ed25519-Signed Update Manifest & enforce strict anti-rollback
+   procedure Verify_Signed_Update_Manifest
+     (Provider_PK    : Bytes_32_Array;
+      Installed_Seq  : in out Unsigned_64;
+      Manifest_In    : Bytes_104_Array;
+      Image_Hash_Out : out Bytes_32_Array;
+      Verified_OK    : out Boolean)
+     with Post => (if Verified_OK then
+                     Installed_Seq > Installed_Seq'Old
+                   else
+                     Installed_Seq = Installed_Seq'Old
+                     and then Image_Hash_Out = Zero_Key_32);
 
    ---------------------------------------------------------------------------
    --  3. Authenticated Encrypted Data-Plane Transport (Port :6381)         --

@@ -1,6 +1,6 @@
 ------------------------------------------------------------------------------
---  NakedKV_Workers — Bounded Request Queues & Sharded Multicore Execution  --
---  Implements Sections 6, 7, 11, 12, 18 (SPARK_Mode => On)                 --
+--  NakedKV_Workers — Bounded Queues, RESP2/RESP3, Multi-Key & Transactions --
+--  Implements Sections 3, 6, 7, 11, 12, 18, 20 (SPARK_Mode => On)          --
 ------------------------------------------------------------------------------
 pragma SPARK_Mode (On);
 
@@ -14,6 +14,8 @@ with NakedKV_Scheduler;   use NakedKV_Scheduler;
 with NakedKV_Replication; use NakedKV_Replication;
 with NakedKV_Metrics;     use NakedKV_Metrics;
 with NakedKV_Engine;      use NakedKV_Engine;
+with NakedKV_Structures;  use NakedKV_Structures;
+with NakedKV_PubSub;      use NakedKV_PubSub;
 with NakedKV_RESP;        use NakedKV_RESP;
 
 package NakedKV_Workers is
@@ -53,9 +55,9 @@ package NakedKV_Workers is
    --  Bounded FIFO Ring Queue per Worker Core (Section 7 & 18):
    --    Proves no silent overwrite, no out-of-bounds, and exact tenant attribution!
    type Bounded_Request_Queue is record
-      Head  : Queue_Slot_Index := 1;
-      Tail  : Queue_Slot_Index := 1;
-      Count : Queue_Count_Type := 0;
+      Head  : Queue_Slot_Index   := 1;
+      Tail  : Queue_Slot_Index   := 1;
+      Count : Queue_Count_Type   := 0;
       Ring  : Request_Ring_Array := (others => Empty_Request);
    end record;
 
@@ -102,27 +104,31 @@ package NakedKV_Workers is
 
    ---------------------------------------------------------------------------
    --  Hardware-Independent Sharded Multicore Database Instance             --
-   --  Shared verbatim by Host (E2) and Bare-Metal x86-64 (M3..M7)!         --
+   --  Shared verbatim by Host (E2) and Bare-Metal x86-64 (M3..M15)!        --
    ---------------------------------------------------------------------------
    type Shard_Store_Array is array (Shard_ID) of Shard_Store;
    type Worker_Queue_Array is array (Core_ID) of Bounded_Request_Queue;
 
    type NakedKV_Instance is record
-      Tenants   : Tenant_Registry;
-      Auth      : Auth_Manager;
-      Routing   : Routing_Config;
-      Placement : Cluster_Placement;
-      DRR       : DRR_Scheduler;
-      Repl      : Replication_Controller;
-      Metrics   : Metrics_Ledger;
-      Shards    : Shard_Store_Array;
-      Queues    : Worker_Queue_Array;
+      Tenants    : Tenant_Registry;
+      Auth       : Auth_Manager;
+      Routing    : Routing_Config;
+      Placement  : Cluster_Placement;
+      DRR        : DRR_Scheduler;
+      Repl       : Replication_Controller;
+      Metrics    : Metrics_Ledger;
+      Shards     : Shard_Store_Array;
+      Structures : Struct_Arena;
+      PubSub     : PubSub_Bus;
+      Queues     : Worker_Queue_Array;
    end record;
 
    function Instance_Well_Formed (Inst : NakedKV_Instance) return Boolean is
      (Registry_Well_Formed (Inst.Tenants)
       and then Config_Well_Formed (Inst.Routing)
       and then DRR_Well_Formed (Inst.DRR)
+      and then Struct_Arena_Well_Formed (Inst.Structures)
+      and then PubSub_Well_Formed (Inst.PubSub)
       and then (for all S in Shard_ID => Store_Well_Formed (Inst.Shards (S))));
 
    procedure Init_Instance
@@ -132,16 +138,17 @@ package NakedKV_Workers is
       Local_Node : Node_ID            := 1)
      with Post => Instance_Well_Formed (Inst);
 
-   --  Execute a parsed RESP2 command under the connection's Session_Context,
-   --  enforcing RBAC, Lifecycle Epoch, Token-Bucket/Work Quota, Logical Shard
-   --  Routing, and Verified Storage Engine Contracts.
+   --  Execute a parsed RESP2/RESP3 command under the connection's Session_Context,
+   --  enforcing RBAC, Lifecycle Epoch, Token-Bucket/Work/Byte Quota, Logical Shard
+   --  Routing, Cross-Shard MSET/MGET Atomicity, MULTI/EXEC/DISCARD, Structured
+   --  Data Types, Tenant-Isolated Pub/Sub, and Verified Storage Engine Contracts.
    procedure Execute_Command
-     (Inst      : in out NakedKV_Instance;
-      Session   : in out Session_Context;
-      Cmd       : Parsed_Command;
-      Now_Ticks : Tick_Type;
+     (Inst       : in out NakedKV_Instance;
+      Session    : in out Session_Context;
+      Cmd        : Parsed_Command;
+      Now_Ticks  : Tick_Type;
       Wire_Bytes : Natural;
-      Resp      : out Encoded_Response)
+      Resp       : out Encoded_Response)
      with Pre  => Instance_Well_Formed (Inst)
                   and then Cmd.Argc in 1 .. Max_Args
                   and then Wire_Bytes <= 65_536,

@@ -4,20 +4,25 @@
 ------------------------------------------------------------------------------
 pragma SPARK_Mode (On);
 
-with Interfaces;       use Interfaces;
-with NakedKV_Types;    use NakedKV_Types;
-with NakedKV_Tenancy;  use NakedKV_Tenancy;
-with NakedKV_Auth;     use NakedKV_Auth;
-with NakedKV_RESP;     use NakedKV_RESP;
-with NakedKV_Workers;  use NakedKV_Workers;
+with Interfaces;         use Interfaces;
+with NakedKV_Types;      use NakedKV_Types;
+with NakedKV_Crypto;     use NakedKV_Crypto;
+with NakedKV_Tenancy;    use NakedKV_Tenancy;
+with NakedKV_Auth;       use NakedKV_Auth;
+with NakedKV_Structures; use NakedKV_Structures;
+with NakedKV_PubSub;     use NakedKV_PubSub;
+with NakedKV_RESP;       use NakedKV_RESP;
+with NakedKV_Workers;    use NakedKV_Workers;
 
 package NakedKV_Mgmt is
    pragma Preelaborate;
 
    type Mgmt_State is record
-      Config_Version    : Unsigned_64 := 0;
-      Last_Idempotency  : Unsigned_64 := 0;
-      Last_Signed_Nonce : Unsigned_64 := 0;
+      Config_Version         : Unsigned_64    := 0;
+      Last_Idempotency       : Unsigned_64    := 0;
+      Last_Signed_Nonce      : Unsigned_64    := 0;
+      Installed_Image_Seq    : Unsigned_64    := 1;
+      Installed_Image_SHA256 : Bytes_32_Array := (others => 0);
    end record;
 
    procedure Provision_Tenant_Atomic
@@ -67,7 +72,13 @@ package NakedKV_Mgmt is
                               and then (for all S in Shard_ID =>
                                           (for all I in NakedKV_Types.Slot_Index =>
                                              not (Inst.Shards (S).Slots (I).Occupied
-                                                  and then Inst.Shards (S).Slots (I).Owner = T))))
+                                                  and then Inst.Shards (S).Slots (I).Owner = T)))
+                              and then (for all K in Struct_Index =>
+                                          not (Inst.Structures.Objs (K).Occupied
+                                               and then Inst.Structures.Objs (K).Owner = T))
+                              and then (for all P in PubSub_Index =>
+                                          not (Inst.PubSub.Subs (P).Active
+                                               and then Inst.PubSub.Subs (P).Tenant = T)))
                   and then (for all Other in Tenant_ID =>
                               (if Other /= T then
                                  Inst.Tenants.Tenants (Other) =

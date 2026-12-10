@@ -126,7 +126,12 @@ package body NakedKV_Auth is
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
             Role          => Role_Tenant_Admin,
-            Expires_At    => Exp_Tick);
+            Expires_At    => Exp_Tick,
+            Proto         => Proto_RESP2,
+            Conn_ID       => 0,
+            In_Multi      => False,
+            Txn_Count     => 0,
+            Txn_Cmds      => Empty_Txn_Queue);
          Status := Status_OK;
       elsif Match_RW then
          Mgr.Tenants (T).Failed_Attempts := 0;
@@ -136,7 +141,12 @@ package body NakedKV_Auth is
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
             Role          => Role_Read_Write,
-            Expires_At    => Exp_Tick);
+            Expires_At    => Exp_Tick,
+            Proto         => Proto_RESP2,
+            Conn_ID       => 0,
+            In_Multi      => False,
+            Txn_Count     => 0,
+            Txn_Cmds      => Empty_Txn_Queue);
          Status := Status_OK;
       elsif Match_RO then
          Mgr.Tenants (T).Failed_Attempts := 0;
@@ -146,7 +156,12 @@ package body NakedKV_Auth is
             Epoch         => Reg.Tenants (T).Epoch,
             Cred_Gen      => Mgr.Tenants (T).Cred_Gen,
             Role          => Role_Read_Only,
-            Expires_At    => Exp_Tick);
+            Expires_At    => Exp_Tick,
+            Proto         => Proto_RESP2,
+            Conn_ID       => 0,
+            In_Multi      => False,
+            Txn_Count     => 0,
+            Txn_Cmds      => Empty_Txn_Queue);
          Status := Status_OK;
       else
          if Mgr.Tenants (T).Failed_Attempts < Natural'Last then
@@ -182,7 +197,12 @@ package body NakedKV_Auth is
             Epoch         => 0,
             Cred_Gen      => 0,
             Role          => Role_Provider_Admin,
-            Expires_At    => No_Expiration);
+            Expires_At    => No_Expiration,
+            Proto         => Proto_RESP2,
+            Conn_ID       => 0,
+            In_Multi      => False,
+            Txn_Count     => 0,
+            Txn_Cmds      => Empty_Txn_Queue);
          Status := Status_OK;
       else
          Status := Status_Unauthenticated;

@@ -436,6 +436,132 @@ package body NakedKV_RESP is
       Resp.Bytes (5) := LF_Byte;
    end Encode_Null_Bulk;
 
+   procedure Encode_Null
+     (Proto : Resp_Proto_Ver;
+      Resp  : out Encoded_Response)
+   is
+   begin
+      if Proto = Proto_RESP3 then
+         Resp := (Bytes => (others => 0), Len => 3);
+         Resp.Bytes (1) := Character'Pos ('_');
+         Resp.Bytes (2) := CR_Byte;
+         Resp.Bytes (3) := LF_Byte;
+      else
+         Encode_Null_Bulk (Resp);
+      end if;
+   end Encode_Null;
+
+   procedure Encode_Boolean
+     (Proto : Resp_Proto_Ver;
+      Val   : Boolean;
+      Resp  : out Encoded_Response)
+   is
+   begin
+      Resp := (Bytes => (others => 0), Len => 4);
+      if Proto = Proto_RESP3 then
+         Resp.Bytes (1) := Character'Pos ('#');
+         Resp.Bytes (2) := (if Val then Character'Pos ('t') else Character'Pos ('f'));
+      else
+         Resp.Bytes (1) := Character'Pos (':');
+         Resp.Bytes (2) := (if Val then Character'Pos ('1') else Character'Pos ('0'));
+      end if;
+      Resp.Bytes (3) := CR_Byte;
+      Resp.Bytes (4) := LF_Byte;
+   end Encode_Boolean;
+
+   procedure Encode_Hello_Handshake
+     (Proto : Resp_Proto_Ver;
+      Resp  : out Encoded_Response)
+   is
+      Body_RESP3 : constant String :=
+        "%4" & ASCII.CR & ASCII.LF &
+        "$6" & ASCII.CR & ASCII.LF & "server" & ASCII.CR & ASCII.LF &
+        "$7" & ASCII.CR & ASCII.LF & "nakedkv" & ASCII.CR & ASCII.LF &
+        "$7" & ASCII.CR & ASCII.LF & "version" & ASCII.CR & ASCII.LF &
+        "$5" & ASCII.CR & ASCII.LF & "0.3.0" & ASCII.CR & ASCII.LF &
+        "$5" & ASCII.CR & ASCII.LF & "proto" & ASCII.CR & ASCII.LF &
+        ":3" & ASCII.CR & ASCII.LF &
+        "$4" & ASCII.CR & ASCII.LF & "mode" & ASCII.CR & ASCII.LF &
+        "$10" & ASCII.CR & ASCII.LF & "bare-metal" & ASCII.CR & ASCII.LF;
+      Body_RESP2 : constant String :=
+        "*8" & ASCII.CR & ASCII.LF &
+        "$6" & ASCII.CR & ASCII.LF & "server" & ASCII.CR & ASCII.LF &
+        "$7" & ASCII.CR & ASCII.LF & "nakedkv" & ASCII.CR & ASCII.LF &
+        "$7" & ASCII.CR & ASCII.LF & "version" & ASCII.CR & ASCII.LF &
+        "$5" & ASCII.CR & ASCII.LF & "0.3.0" & ASCII.CR & ASCII.LF &
+        "$5" & ASCII.CR & ASCII.LF & "proto" & ASCII.CR & ASCII.LF &
+        ":2" & ASCII.CR & ASCII.LF &
+        "$4" & ASCII.CR & ASCII.LF & "mode" & ASCII.CR & ASCII.LF &
+        "$10" & ASCII.CR & ASCII.LF & "bare-metal" & ASCII.CR & ASCII.LF;
+   begin
+      Resp := (Bytes => (others => 0), Len => 0);
+      if Proto = Proto_RESP3 then
+         for I in 1 .. Body_RESP3'Length loop
+            Resp.Bytes (I) := Byte (Character'Pos (Body_RESP3 (Body_RESP3'First + I - 1)));
+         end loop;
+         Resp.Len := Body_RESP3'Length;
+      else
+         for I in 1 .. Body_RESP2'Length loop
+            Resp.Bytes (I) := Byte (Character'Pos (Body_RESP2 (Body_RESP2'First + I - 1)));
+         end loop;
+         Resp.Len := Body_RESP2'Length;
+      end if;
+   end Encode_Hello_Handshake;
+
+   procedure Begin_Array_Header
+     (Count : Natural;
+      Resp  : out Encoded_Response)
+   is
+   begin
+      Resp := (Bytes => (others => 0), Len => 0);
+      Resp.Bytes (1) := Character'Pos ('*');
+      if Count >= 10 then
+         Resp.Bytes (2) := Byte (Character'Pos ('0') + (Count / 10));
+         Resp.Bytes (3) := Byte (Character'Pos ('0') + (Count mod 10));
+         Resp.Bytes (4) := CR_Byte;
+         Resp.Bytes (5) := LF_Byte;
+         Resp.Len       := 5;
+      else
+         Resp.Bytes (2) := Byte (Character'Pos ('0') + Count);
+         Resp.Bytes (3) := CR_Byte;
+         Resp.Bytes (4) := LF_Byte;
+         Resp.Len       := 4;
+      end if;
+   end Begin_Array_Header;
+
+   procedure Append_Response_Slice
+     (Dest     : in out Encoded_Response;
+      Item     : Encoded_Response;
+      Overflow : out Boolean)
+   is
+      Old_Len : constant Natural := Dest.Len;
+   begin
+      if Old_Len + Item.Len > Max_Wire_Resp then
+         Overflow := True;
+         return;
+      end if;
+      for I in 1 .. Item.Len loop
+         pragma Loop_Invariant
+           (Old_Len + Item.Len <= Max_Wire_Resp
+            and then Dest.Len = Old_Len);
+         Dest.Bytes (Old_Len + I) := Item.Bytes (I);
+      end loop;
+      Dest.Len := Old_Len + Item.Len;
+      Overflow := False;
+   end Append_Response_Slice;
+
+   procedure Encode_Bulk_Bytes
+     (Data : Byte_Array;
+      Resp : out Encoded_Response)
+   is
+      V : Value_Type := Empty_Value;
+   begin
+      if Data'Length > 0 then
+         V := Make_Value (Data);
+      end if;
+      Encode_Bulk_Value (V, Resp);
+   end Encode_Bulk_Bytes;
+
    procedure Encode_Bulk_Value
      (Val  : Value_Type;
       Resp : out Encoded_Response)

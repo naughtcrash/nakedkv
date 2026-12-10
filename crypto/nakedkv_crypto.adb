@@ -222,6 +222,101 @@ package body NakedKV_Crypto is
       end;
    end Verify_Signed_Management_Request;
 
+   procedure Compute_SHA256
+     (Data       : Byte_Array;
+      Digest_Out : out Bytes_32_Array)
+   is
+      M_Len : constant N32 := N32 (Data'Length);
+      Msg   : Byte_Seq (0 .. M_Len - 1) := (others => 0);
+      Dig   : Bytes_32;
+   begin
+      for I in 0 .. Data'Length - 1 loop
+         Msg (N32 (I)) := Data (Data'First + I);
+      end loop;
+      SPARKNaCl.Hashing.SHA256.Hash (Dig, Msg);
+      Digest_Out := From_NaCl_32 (Dig);
+   end Compute_SHA256;
+
+   procedure Sign_Software_Update_Manifest
+     (Provider_Seed : Bytes_32_Array;
+      Build_Seq     : Unsigned_64;
+      Image_SHA256  : Bytes_32_Array;
+      Manifest_Out  : out Bytes_104_Array)
+   is
+      PK     : SPARKNaCl.Sign.Signing_PK;
+      SK     : SPARKNaCl.Sign.Signing_SK;
+      Seq_B8 : Byte_Array (1 .. 8) := (others => 0);
+      M_Buf  : Byte_Seq (0 .. 39)  := (others => 0);
+      SM_Buf : Byte_Seq (0 .. 103) := (others => 0);
+   begin
+      Manifest_Out := (others => 0);
+      Encode_BE64 (Build_Seq, Seq_B8);
+      for I in 0 .. 7 loop
+         M_Buf (N32 (I)) := Seq_B8 (I + 1);
+      end loop;
+      for I in 0 .. 31 loop
+         M_Buf (N32 (8 + I)) := Image_SHA256 (I + 1);
+      end loop;
+
+      SPARKNaCl.Sign.Keypair (To_NaCl_32 (Provider_Seed), PK, SK);
+      SPARKNaCl.Sign.Sign (SM_Buf, M_Buf, SK);
+      SPARKNaCl.Sign.Sanitize (SK);
+
+      for I in 0 .. 103 loop
+         Manifest_Out (1 + I) := SM_Buf (N32 (I));
+      end loop;
+   end Sign_Software_Update_Manifest;
+
+   procedure Verify_Signed_Update_Manifest
+     (Provider_PK    : Bytes_32_Array;
+      Installed_Seq  : in out Unsigned_64;
+      Manifest_In    : Bytes_104_Array;
+      Image_Hash_Out : out Bytes_32_Array;
+      Verified_OK    : out Boolean)
+   is
+      SM_Buf   : Byte_Seq (0 .. 103) := (others => 0);
+      M_Buf    : Byte_Seq (0 .. 103) := (others => 0);
+      PK       : SPARKNaCl.Sign.Signing_PK;
+      Sig_OK   : Boolean;
+      M_Actual : I32;
+      Seq_B8   : Byte_Array (1 .. 8) := (others => 0);
+      Rx_Seq   : Unsigned_64;
+   begin
+      Image_Hash_Out := Zero_Key_32;
+      Verified_OK    := False;
+
+      for I in 0 .. 103 loop
+         SM_Buf (N32 (I)) := Manifest_In (1 + I);
+      end loop;
+
+      SPARKNaCl.Sign.PK_From_Bytes (To_NaCl_32 (Provider_PK), PK);
+      SPARKNaCl.Sign.Open (M_Buf, Sig_OK, M_Actual, SM_Buf, PK);
+
+      if not Sig_OK or else M_Actual /= 40 then
+         Sanitize (M_Buf);
+         return;
+      end if;
+
+      for I in 0 .. 7 loop
+         Seq_B8 (I + 1) := M_Buf (N32 (I));
+      end loop;
+      Rx_Seq := Decode_BE64 (Seq_B8);
+
+      --  Strict anti-rollback enforcement (Build_Seq > Installed_Seq)
+      if Rx_Seq <= Installed_Seq then
+         Sanitize (M_Buf);
+         return;
+      end if;
+
+      for I in 0 .. 31 loop
+         Image_Hash_Out (1 + I) := M_Buf (N32 (8 + I));
+      end loop;
+
+      Sanitize (M_Buf);
+      Installed_Seq := Rx_Seq;
+      Verified_OK   := True;
+   end Verify_Signed_Update_Manifest;
+
    ---------------------------------------------------------------------------
    --  3. Authenticated Encrypted Data-Plane Transport (:6381)              --
    ---------------------------------------------------------------------------

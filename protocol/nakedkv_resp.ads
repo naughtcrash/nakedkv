@@ -11,9 +11,9 @@ with NakedKV_Types; use NakedKV_Types;
 package NakedKV_RESP is
    pragma Pure;
 
-   Max_Args      : constant := 6;
+   Max_Args      : constant := 10;
    Max_Arg_Bytes : constant := Max_Val_Len; --  256 bytes per argument
-   Max_Wire_Resp : constant := 512;
+   Max_Wire_Resp : constant := 1024;
 
    subtype Arg_Count_Type is Natural range 0 .. Max_Args;
    subtype Arg_Index_Type is Positive range 1 .. Max_Args;
@@ -95,9 +95,49 @@ package NakedKV_RESP is
    procedure Encode_Null_Bulk (Resp : out Encoded_Response)
      with Post => Resp.Len = 5;
 
+   --  Protocol-aware Null encoder: "$-1\r\n" (RESP2) vs "_\r\n" (RESP3)
+   procedure Encode_Null
+     (Proto : Resp_Proto_Ver;
+      Resp  : out Encoded_Response)
+     with Post => Resp.Len in 3 .. 5;
+
+   --  Protocol-aware Boolean encoder: ":1\r\n"/":0\r\n" (RESP2) vs "#t\r\n"/"#f\r\n" (RESP3)
+   procedure Encode_Boolean
+     (Proto : Resp_Proto_Ver;
+      Val   : Boolean;
+      Resp  : out Encoded_Response)
+     with Post => Resp.Len = 4;
+
+   --  HELLO 2 (RESP2 Array) & HELLO 3 (RESP3 Typed Map "%4\r\n...") Handshake Replies
+   procedure Encode_Hello_Handshake
+     (Proto : Resp_Proto_Ver;
+      Resp  : out Encoded_Response)
+     with Post => Resp.Len in 10 .. Max_Wire_Resp;
+
+   --  Multibulk / RESP Array Builders (*<Count>\r\n + element concatenation)
+   procedure Begin_Array_Header
+     (Count : Natural;
+      Resp  : out Encoded_Response)
+     with Pre  => Count <= 99,
+          Post => Resp.Len in 4 .. 5;
+
+   procedure Append_Response_Slice
+     (Dest     : in out Encoded_Response;
+      Item     : Encoded_Response;
+      Overflow : out Boolean)
+     with Pre  => Dest.Len in 1 .. Max_Wire_Resp
+                  and then Item.Len in 1 .. Max_Wire_Resp,
+          Post => Dest.Len in 1 .. Max_Wire_Resp;
+
    procedure Encode_Bulk_Value
      (Val  : Value_Type;
       Resp : out Encoded_Response)
      with Post => Resp.Len in 6 .. Max_Wire_Resp;
+
+   procedure Encode_Bulk_Bytes
+     (Data : Byte_Array;
+      Resp : out Encoded_Response)
+     with Pre  => Data'Length <= Max_Val_Len,
+          Post => Resp.Len in 6 .. Max_Wire_Resp;
 
 end NakedKV_RESP;
