@@ -105,13 +105,19 @@ class BareMetalApplianceNode:
     def boot(self) -> None:
         self._serial_buf.clear()
         self.nonce = 1
+        fw_args: list[str] = []
+        if self.ovmf_path:
+            if self.ovmf_path.endswith("OVMF.fd") and os.path.getsize(self.ovmf_path) <= 8 * 1024 * 1024:
+                fw_args = ["-bios", self.ovmf_path]
+            else:
+                fw_args = ["-drive", f"if=pflash,format=raw,readonly=on,file={self.ovmf_path}"]
         cmd = [
             "qemu-system-x86_64",
             "-machine", "pc",
             "-cpu", "qemu64,+rdrand",
             "-smp", "4",
             "-m", "256M",
-            "-drive", f"if=pflash,format=raw,readonly=on,file={self.ovmf_path}",
+            *fw_args,
             "-cdrom", self.iso_path,
             "-boot", "d",
             "-netdev",
@@ -238,7 +244,24 @@ def main() -> int:
     iso_n1 = os.path.join(repo_root, "boot", "build", "nakedkv.iso")
     iso_n2 = os.path.join(repo_root, "boot", "build", "nakedkv_node2.iso")
     secure_cli = os.path.join(repo_root, "tests", "bin", "nakedkv_secure_cli")
-    ovmf_path = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+    def resolve_ovmf_path() -> str:
+        env_p = os.environ.get("OVMF_PATH", "")
+        if env_p.lower() == "bios":
+            return ""
+        for p in (
+            env_p,
+            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+            "/usr/local/share/qemu/edk2-x86_64-code.fd",
+            "/usr/share/ovmf/OVMF.fd",
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/qemu/OVMF.fd",
+        ):
+            if p and os.path.exists(p):
+                return p
+        return ""
+
+    ovmf_path = resolve_ovmf_path()
     state_json_path = os.path.join(repo_root, "experiments", "pilot_control_plane_state.json")
 
     for p in (iso_n1, iso_n2, secure_cli):

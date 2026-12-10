@@ -1,0 +1,96 @@
+name: NakedKV 11-Gate Formal & Bare-Metal CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-spark-tla-and-baremetal:
+    name: 11-Gate SPARK + TLA+ + Bare-Metal x86-64 Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout NakedKV
+        uses: actions/checkout@v4
+
+      - name: Install QEMU x86-64, OVMF UEFI, GRUB2 Multiboot2, Redis & Java
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            ovmf \
+            grub-common \
+            grub-pc-bin \
+            grub-efi-amd64-bin \
+            xorriso \
+            mtools \
+            redis-server \
+            redis-tools \
+            default-jre-headless \
+            unzip \
+            curl \
+            ca-certificates \
+            python3
+          sudo systemctl stop redis-server || true
+
+      - name: Cache Alire Toolchains, GNATprove & TLA+ Tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/alr
+            ~/.local/share/alire
+            ~/.alire
+            ~/tla-cache
+          key: nakedkv-linux-toolchains-v1
+
+      - name: Install Alire, GNAT Native, GNAT x86_64-elf, GPRbuild, GNATprove & TLC
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/tla-cache"
+          export PATH="$HOME/.local/bin:$HOME/.alire/bin:$PATH"
+
+          if [[ ! -x "$HOME/.local/bin/alr" ]]; then
+            curl -fsSL -o /tmp/alr.zip \
+              https://github.com/alire-project/alire/releases/download/v2.1.1/alr-2.1.1-bin-x86_64-linux.zip
+            unzip -q -o /tmp/alr.zip -d /tmp/alr-unpack
+            cp /tmp/alr-unpack/bin/alr "$HOME/.local/bin/alr"
+            chmod +x "$HOME/.local/bin/alr"
+          fi
+          alr --version
+
+          if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" 2>/dev/null | grep -q .; then
+            alr -n toolchain --select gnat_native=14.2.1 gprbuild || alr -n toolchain --select gnat_native gprbuild
+          fi
+          if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" 2>/dev/null | grep -q .; then
+            alr -n toolchain --select gnat_x86_64_elf
+          fi
+          if [[ ! -x "$HOME/.alire/bin/gnatprove" ]]; then
+            alr -n install --prefix="$HOME/.alire" gnatprove=14.1.1 || alr -n install --prefix="$HOME/.alire" gnatprove
+          fi
+
+          if [[ ! -f "$HOME/tla-cache/tla2tools.jar" ]]; then
+            curl -fsSL -o "$HOME/tla-cache/tla2tools.jar" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          fi
+
+      - name: Execute All 11 Mandatory NakedKV Quality Gates (Formal + Bare-Metal)
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.alire/bin:$PATH"
+          export TLA_JAR="$HOME/tla-cache/tla2tools.jar"
+          ./tools/ci_verify_all.sh
+
+      - name: Upload Signed Bare-Metal Appliance ISO & Formal Proof Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: nakedkv-baremetal-appliance-and-proofs
+          path: |
+            boot/build/nakedkv.elf
+            boot/build/nakedkv.elf.manifest
+            boot/build/nakedkv.iso
+            verification/spark/obj/gnatprove/gnatprove.out

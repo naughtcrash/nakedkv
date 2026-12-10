@@ -63,7 +63,25 @@ def main() -> int:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     iso_path = os.path.join(repo_root, "boot", "build", "nakedkv.iso")
     secure_cli = os.path.join(repo_root, "tests", "bin", "nakedkv_secure_cli")
-    ovmf_path = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+    def ovmf_qemu_args() -> list[str]:
+        env_p = os.environ.get("OVMF_PATH", "")
+        if env_p.lower() == "bios":
+            return []
+        candidates = [
+            env_p,
+            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+            "/usr/local/share/qemu/edk2-x86_64-code.fd",
+            "/usr/share/ovmf/OVMF.fd",
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/qemu/OVMF.fd",
+        ]
+        for p in candidates:
+            if p and os.path.exists(p):
+                if p.endswith("OVMF.fd") and os.path.getsize(p) <= 8 * 1024 * 1024:
+                    return ["-bios", p]
+                return ["-drive", f"if=pflash,format=raw,readonly=on,file={p}"]
+        return []
 
     if not os.path.exists(iso_path):
         print(f"ERROR: Missing {iso_path}; run tools/build_baremetal.sh first.", file=sys.stderr)
@@ -81,7 +99,7 @@ def main() -> int:
         "-cpu", "qemu64,+rdrand",
         "-smp", "4",
         "-m", "256M",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_path}",
+        *ovmf_qemu_args(),
         "-cdrom", iso_path,
         "-boot", "d",
         "-netdev",

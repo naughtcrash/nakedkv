@@ -17,14 +17,24 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export MACOSX_DEPLOYMENT_TARGET=15.0
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  export MACOSX_DEPLOYMENT_TARGET=15.0
+fi
 
-GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
-GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
-GNATPROVE_DIR="$(find "${HOME}/.local/share/alire/releases" -maxdepth 1 -name "gnatprove*" | sort | tail -n 1)"
+if [[ -d "${HOME}/.alire/bin" ]]; then
+  export PATH="${HOME}/.alire/bin:${PATH}"
+fi
+if [[ -d "${HOME}/.local/share/alire/toolchains" ]]; then
+  GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+  GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
+  [[ -n "${GNAT_NATIVE_DIR}" ]] && export PATH="${GNAT_NATIVE_DIR}/bin:${PATH}"
+  [[ -n "${GPRBUILD_DIR}" ]] && export PATH="${GPRBUILD_DIR}/bin:${PATH}"
+fi
+if [[ -d "${HOME}/.local/share/alire/releases" ]]; then
+  GNATPROVE_DIR="$(find "${HOME}/.local/share/alire/releases" -maxdepth 1 -name "gnatprove*" | sort | tail -n 1)"
+  [[ -n "${GNATPROVE_DIR}" ]] && export PATH="${GNATPROVE_DIR}/bin:${PATH}"
+fi
 TLA_JAR="${TLA_JAR:-${HOME}/Downloads/tla2tools.jar}"
-
-export PATH="${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${GNATPROVE_DIR}/bin:${PATH}"
 
 echo "======================================================================"
 echo " [GATE 1/11] M0 Minimal Bare-Metal x86_64-elf Runtime Validation"

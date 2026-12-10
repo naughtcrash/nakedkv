@@ -1,5 +1,7 @@
 # NakedKV
 
+[![NakedKV 11-Gate Formal & Bare-Metal CI](https://github.com/naughtcrash/nakedkv/actions/workflows/ci.yml/badge.svg)](https://github.com/naughtcrash/nakedkv/actions/workflows/ci.yml)
+
 **Formally Verified, Bare-Metal, Multicore, Multi-Tenant In-Memory Database**  
 *No OS. Just data.*
 

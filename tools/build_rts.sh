@@ -7,15 +7,24 @@ ADAINC="${RTS_DIR}/adainclude"
 ADALIB="${RTS_DIR}/adalib"
 
 # Locate x86_64-elf toolchain and reference target-independent pure GNAT specs
-X86_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" | sort | tail -n 1)"
-NATIVE_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+X86_TOOLCHAIN_DIR=""
+if [[ -d "${HOME}/.local/share/alire/toolchains" ]]; then
+  X86_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" | sort | tail -n 1)"
+fi
+NATIVE_TOOLCHAIN_DIR=""
+if [[ -d "${HOME}/.local/share/alire/toolchains" ]]; then
+  NATIVE_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+fi
 
-if [[ -z "${X86_TOOLCHAIN_DIR}" ]]; then
-  echo "ERROR: gnat_x86_64_elf toolchain not found in ~/.local/share/alire/toolchains" >&2
+if [[ -n "${X86_TOOLCHAIN_DIR}" ]]; then
+  X86_BIN="${X86_TOOLCHAIN_DIR}/bin"
+elif command -v x86_64-elf-gcc >/dev/null 2>&1; then
+  X86_BIN="$(dirname "$(command -v x86_64-elf-gcc)")"
+else
+  echo "ERROR: gnat_x86_64_elf toolchain not found" >&2
   exit 1
 fi
 
-X86_BIN="${X86_TOOLCHAIN_DIR}/bin"
 CC="${X86_BIN}/x86_64-elf-gcc"
 AR="${X86_BIN}/x86_64-elf-ar"
 RANLIB="${X86_BIN}/x86_64-elf-ranlib"

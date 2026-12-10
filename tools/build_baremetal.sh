@@ -8,13 +8,25 @@ OBJ_DIR="${BUILD_DIR}/obj"
 ISO_ROOT1="${BUILD_DIR}/isoroot_node1"
 ISO_ROOT2="${BUILD_DIR}/isoroot_node2"
 
-X86_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" | sort | tail -n 1)"
-if [[ -z "${X86_TOOLCHAIN_DIR}" ]]; then
+X86_TOOLCHAIN_DIR=""
+if [[ -d "${HOME}/.local/share/alire/toolchains" ]]; then
+  X86_TOOLCHAIN_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" | sort | tail -n 1)"
+fi
+if [[ -n "${X86_TOOLCHAIN_DIR}" ]]; then
+  X86_BIN="${X86_TOOLCHAIN_DIR}/bin"
+elif command -v x86_64-elf-gcc >/dev/null 2>&1; then
+  X86_BIN="$(dirname "$(command -v x86_64-elf-gcc)")"
+else
   echo "ERROR: gnat_x86_64_elf toolchain not found." >&2
   exit 1
 fi
 
-X86_BIN="${X86_TOOLCHAIN_DIR}/bin"
+GRUB_FILE="$(command -v x86_64-elf-grub-file || command -v grub-file || true)"
+GRUB_MKRESCUE="$(command -v x86_64-elf-grub-mkrescue || command -v grub-mkrescue || true)"
+if [[ -z "${GRUB_FILE}" || -z "${GRUB_MKRESCUE}" ]]; then
+  echo "ERROR: grub-file / grub-mkrescue not found." >&2
+  exit 1
+fi
 CC="${X86_BIN}/x86_64-elf-gcc"
 LD="${X86_BIN}/x86_64-elf-ld"
 GNATBIND="${X86_BIN}/x86_64-elf-gnatbind"
@@ -128,9 +140,9 @@ echo "[BARE-METAL] Linking standalone W^X ELF64 machine image (nakedkv.elf)..."
   "${RTS_DIR}/adalib/libgnat.a" \
   "${LIBGCC}"
 
-echo "[BARE-METAL] Verifying Multiboot2 header compliance..."
-x86_64-elf-grub-file --is-x86-multiboot2 "${BUILD_DIR}/nakedkv.elf"
-echo "  -> Multiboot2 header VALID."
+echo "[BARE-METAL] Verifying Multiboot2 header & zero-OS ELF64 W^X compliance..."
+"${GRUB_FILE}" --is-x86-multiboot2 "${BUILD_DIR}/nakedkv.elf"
+python3 "${REPO_ROOT}/tools/audit_baremetal_elf.py" "${BUILD_DIR}/nakedkv.elf"
 
 if [[ -x "${REPO_ROOT}/tests/bin/nakedkv_image_signer" ]]; then
   "${REPO_ROOT}/tests/bin/nakedkv_image_signer" \
@@ -155,7 +167,11 @@ menuentry "NakedKV Bare-Metal Appliance (Node ${node_id})" {
     boot
 }
 EOF
-  x86_64-elf-grub-mkrescue -o "${out_iso}" "${iso_root}" 2>/dev/null
+  "${GRUB_MKRESCUE}" -o "${out_iso}" "${iso_root}" 2>/dev/null
+  if [[ ! -s "${out_iso}" ]]; then
+    echo "ERROR: Failed to generate ${out_iso} (ensure xorriso and mtools are installed)." >&2
+    exit 1
+  fi
 }
 
 echo "[BARE-METAL] Creating bootable Multiboot2 appliance images (Node 1 & Node 2)..."

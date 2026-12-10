@@ -82,7 +82,25 @@ def main() -> int:
     manifest_path = os.path.join(repo_root, "boot", "build", "nakedkv.elf.manifest")
     secure_cli = os.path.join(repo_root, "tests", "bin", "nakedkv_secure_cli")
     signer_cli = os.path.join(repo_root, "tests", "bin", "nakedkv_image_signer")
-    ovmf_path = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+    def ovmf_qemu_args() -> list[str]:
+        env_p = os.environ.get("OVMF_PATH", "")
+        if env_p.lower() == "bios":
+            return []
+        candidates = [
+            env_p,
+            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+            "/usr/local/share/qemu/edk2-x86_64-code.fd",
+            "/usr/share/ovmf/OVMF.fd",
+            "/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "/usr/share/OVMF/OVMF_CODE.fd",
+            "/usr/share/qemu/OVMF.fd",
+        ]
+        for p in candidates:
+            if p and os.path.exists(p):
+                if p.endswith("OVMF.fd") and os.path.getsize(p) <= 8 * 1024 * 1024:
+                    return ["-bios", p]
+                return ["-drive", f"if=pflash,format=raw,readonly=on,file={p}"]
+        return []
 
     for p in (iso_path, elf_path, secure_cli, signer_cli):
         if not os.path.exists(p):
@@ -109,7 +127,7 @@ def main() -> int:
         "-object", "memory-backend-ram,id=m1,size=128M",
         "-numa", "node,nodeid=0,cpus=0-1,memdev=m0",
         "-numa", "node,nodeid=1,cpus=2-3,memdev=m1",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_path}",
+        *ovmf_qemu_args(),
         "-cdrom", iso_path,
         "-boot", "d",
         "-netdev",
