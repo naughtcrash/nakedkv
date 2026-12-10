@@ -91,3 +91,33 @@ Per Section 35 (*Research and documentation principles*), every architectural mi
    - **Pipelined 80/20 `GET+SET` (`32B, P=16`):** `E2` NakedKV = **`412,634 +/- 22,353` ops/s** (`p50 = 2.30 us/op`) vs `E0` Redis = **`333,198 +/- 3,762` ops/s** (`p50 = 2.89 us/op`).
    - **Memory Footprint:** `E2` NakedKV RSS = **`2,688 KiB`** vs `E0` Redis RSS = **`7,696 KiB`** (`2.86x` smaller RSS; bare-metal `nakedkv.elf` = **`150 KiB`**).
    - **OS Syscall Tax Quantification:** Direct in-process calls to `Execute_Command` (`host_engine_bench`) achieved **`1,847,063` ops/s** (`p99 <= 1,000 ns`), showing that ~98% of single-request `P=1` host latency (`~28 us` vs `~0.54 us`) is spent in POSIX socket syscalls and kernel loopback scheduling rather than SPARK database logic. Full results recorded in `experiments/E0_vs_E2_TCP_Benchmark_Results.md`.
+
+---
+
+## Entry 010 — TLA+ & SPARK Verification of Cross-Shard Multi-Key Atomicity, Structures, `RESP3` & Pub/Sub (2026-12-10)
+
+1. **Problem (Sections 3, 12, 18, 20):** Extend NakedKV to full `RESP3` (`HELLO 3`), cross-shard `MSET`/`MGET`, `MULTI`/`EXEC`/`DISCARD`, Hashes/Lists/Sets/Sorted Sets (`NakedKV_Structures`), and tenant-isolated Pub/Sub (`NakedKV_PubSub`) without introducing partial cross-shard quota-exhaustion writes or unproved verification conditions.
+2. **Hypothesis (H-TLA-2):** Pre-validating both unique new-key quota headroom (`Charged_Slots + Needed_New <= Quota_Slots`) and target shard free-slot availability across all shards before mutating any shard guarantees all-or-nothing cross-shard `MSET` semantics without distributed rollback locks.
+3. **Verification:**
+   - `verification/tla/MultiKeyTransactions.tla` passed exhaustive `TLC` model checking (`1,806,593` generated / `168,960` distinct states, `0` errors) for `QuotaNeverExceededInvariant`, `AtomicAllOrNothingBatchInvariant`, `CrossTenantTxnIsolationInvariant`, and `QueuedBeforeExecNoSideEffectInvariant`.
+   - `gnatprove` proved **`2,267 / 2,267` verification conditions (`0` unproved, `0` justified, `0` `pragma Assume`)** across all **17** `SPARK_Mode => On` units (`222` subprograms/packages).
+   - `tests/differential_redis_test.py` matched **`86 / 86`** `RESP2` and `RESP3` wire responses byte-for-byte against `redis-server 8.10.2`.
+
+---
+
+## Entry 011 — Bare-Metal Q35 PCIe MMIO Caching, UEFI VT-d Handoff & Intel `e1000` RX Ring Wakeup (2026-12-10)
+
+1. **Problem:** Bring up a physical-class **Intel `e1000` Gigabit Ethernet (`82540EM` `0x8086:0x100E`)** MMIO DMA driver alongside ACPI `SRAT` 2-node NUMA and ACPI `DMAR` Intel VT-d IOMMU discovery on Q35 (`tools/test_baremetal_e1000_numa.py`).
+2. **Findings During Bare-Metal Q35 Bring-Up:**
+   - **Q35 PCI 32-bit MMIO Window (`0x8000_0000+`):** OVMF maps Q35 PCIe 32-bit BARs starting at `0x8000_0000` (`e1000` BAR0 = `0x81040000`); updated `boot/multiboot2_entry.S` so `2.0 .. 4.0 GiB` (`0x8000_0000 .. 0xFFFF_FFFF`) is mapped as Uncached MMIO (`PCD=1, PWT=1, NX=1`).
+   - **Intel `e1000` `RCTL.EN` vs `RDT` Ordering & Unified ARP Dispatch:** Hardware/QEMU `e1000` RX rings only wake and flush queued frames on `REG_RDT` write when `RCTL_EN` is already enabled, and `Handle_ARP` required routing through unified `NIC_Transmit_Frame` rather than legacy `VirtIO_Net.Transmit_Frame`.
+   - **Result:** 4-core Q35 + Intel `e1000` + 2-NUMA + Intel VT-d bare-metal appliance booted cleanly and passed live `RESP3`, `MSET`/`MGET`, Structures, `MULTI`/`EXEC`, Pub/Sub, Ed25519 `VERIFYUPDATE`, and `:6381` AEAD RESP3 verification in 11 seconds.
+
+---
+
+## Entry 012 — Empirical Multicore (`1–8` Cores, `Arch B/C/D`), `101`-Tenant Noisy-Neighbor & Memory-Churn Findings (2026-12-10)
+
+1. **Experiments Executed (`benchmarks/run_scientific_suite.py`, `k = 5` trials, Apple M1 8 physical cores):**
+   - **Multicore Architectures (`H3` Supported):** At `8` cores, `Arch_D_Sharded_Uniform` reached **`27,791,921` ops/s** (`32,687,259` ops/s at 4 P-cores, `97.2%` scaling efficiency) and `Arch_D_Sharded_Zipf99` reached **`42,489,822` ops/s**, whereas `Arch_B_Shared_Lock` collapsed from `8,481,281` ops/s (`1` core) to **`2,964,005` ops/s** (`8` cores, **`9.38x` slower than Sharded**) and `Arch_C_Dedicated_Dispatch` saturated at `8.5M–9.3M` ops/s on its single dispatcher core.
+   - **Canonical `100 Normal + 1 Adversarial` Noisy-Neighbor Experiment (`H6` Supported):** Under `40x` `256B` write floods from Tenant 101, `Unisolated_Shared_FIFO` degraded victim throughput to `138,573` ops/s and victim `p99` to `8,000 ns`. **Mode A (`Mode_A_Shared_Weighted_DRR`)** throttled `4,999` adversarial excess writes, restoring victim throughput to **`6,578,947` ops/s (`47.5x` higher)** and reducing victim `p99` to **`1,000 ns` (`8.0x` lower)**; **Mode B (`Mode_B_Dedicated_Cores_Arenas`)** reached **`7,812,500` ops/s** with `p99.9 = 1,000 ns`.
+   - **Memory Churn Trade-Off (`H2` Nuanced):** Fixed `344 B` universal slots eliminate heap fragmentation drift (`0.0%` vs Redis `mem_fragmentation_ratio = 7.69` on small churned datasets) and permit `O(1)` verified zeroization, at the cost of higher raw slot footprint for tiny `32 B` values (`344 B` vs `168 B` slab arena vs `136.7 B` Redis net `jemalloc` payload). Full tables recorded in `experiments/Multicore_And_MultiTenant_Experiments.md`.
