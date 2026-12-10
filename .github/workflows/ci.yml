@@ -11,16 +11,131 @@ permissions:
   contents: read
 
 jobs:
-  verify-spark-tla-and-baremetal:
-    name: 11-Gate SPARK + TLA+ + Bare-Metal x86-64 Verification
+  spark-formal-proofs:
+    name: "SPARK Proof (${{ matrix.shard_name }})"
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard_id: 1
+            shard_name: "Crypto, Types, Memory, Metrics & DRR (6 units)"
+            units: "nakedkv_types.adb nakedkv_hash.adb nakedkv_crypto.adb nakedkv_memory.adb nakedkv_metrics.adb nakedkv_scheduler.adb"
+          - shard_id: 2
+            shard_name: "Tenancy, Auth, Sharding, Placement & HA (5 units)"
+            units: "nakedkv_tenancy.adb nakedkv_auth.adb nakedkv_sharding.adb nakedkv_placement.adb nakedkv_replication.adb"
+          - shard_id: 3
+            shard_name: "KV Engine, Structures, PubSub & RESP2/3 (4 units)"
+            units: "nakedkv_engine.adb nakedkv_structures.adb nakedkv_pubsub.adb nakedkv_resp.adb"
+          - shard_id: 4
+            shard_name: "Multicore Workers, MSET/MGET & MULTI/EXEC (1 unit)"
+            units: "nakedkv_workers.adb"
+          - shard_id: 5
+            shard_name: "Signed Cloud Management, Updates & Migration (1 unit)"
+            units: "nakedkv_mgmt.adb"
 
     steps:
       - name: Checkout NakedKV
         uses: actions/checkout@v4
 
-      - name: Install QEMU x86-64, OVMF UEFI, GRUB2 Multiboot2, Redis & Java
+      - name: Cache Alire GNATprove Toolchain & Shard Why3 Proof Sessions
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/alr
+            ~/.local/share/alire
+            ~/.alire
+            verification/spark/obj/gnatprove
+          key: nakedkv-spark-s${{ matrix.shard_id }}-v3-${{ hashFiles('verification/spark/*.gpr', 'tenancy/*', 'crypto/*.ad*', 'auth/*', 'sharding/*', 'scheduler/*', 'metrics/*', 'memory/*', 'engine/*', 'protocol/*', 'replication/*', 'workers/*', 'management/*') }}
+          restore-keys: |
+            nakedkv-spark-s${{ matrix.shard_id }}-v3-
+
+      - name: Install Alire, GNAT Native, GPRbuild & GNATprove
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unzip curl ca-certificates
+          mkdir -p "$HOME/.local/bin"
+          export PATH="$HOME/.local/bin:$HOME/.alire/bin:$PATH"
+
+          if [[ ! -x "$HOME/.local/bin/alr" ]]; then
+            curl -fsSL -o /tmp/alr.zip \
+              https://github.com/alire-project/alire/releases/download/v2.1.1/alr-2.1.1-bin-x86_64-linux.zip
+            unzip -q -o /tmp/alr.zip -d /tmp/alr-unpack
+            cp /tmp/alr-unpack/bin/alr "$HOME/.local/bin/alr"
+            chmod +x "$HOME/.local/bin/alr"
+          fi
+
+          if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" 2>/dev/null | grep -q .; then
+            alr -n toolchain --select gnat_native=14.2.1 gprbuild || alr -n toolchain --select gnat_native gprbuild
+          fi
+          if [[ ! -x "$HOME/.alire/bin/gnatprove" ]]; then
+            alr -n install --prefix="$HOME/.alire" gnatprove=14.1.1 || alr -n install --prefix="$HOME/.alire" gnatprove
+          fi
+
+      - name: Prove Assigned SPARK Units (Z3 + cvc5 + Alt-Ergo, Zero Unproved)
+        run: |
+          GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+          GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
+          export PATH="${HOME}/.alire/bin:${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${PATH}"
+
+          rm -f verification/spark/obj/gnatprove/*.ali
+          gprbuild -P verification/spark/sparknacl_build.gpr -j0
+          # shellcheck disable=SC2086
+          gnatprove -P verification/spark/nakedkv_spark.gpr -j0 --counterexamples=off --report=fail -u ${{ matrix.units }}
+          head -n 30 verification/spark/obj/gnatprove/gnatprove.out
+          awk '/^Total/ { if ($NF != ".") { print "ERROR: Unproved VCs remain!"; exit 1 } }' \
+            verification/spark/obj/gnatprove/gnatprove.out
+          echo "[PASS] GNATprove shard ${{ matrix.shard_id }}: 100% of VCs proved (ZERO unproved)!"
+
+  tla-model-checking:
+    name: "TLA+ TLC (${{ matrix.suite_name }})"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite_id: 1
+            suite_name: "ReplicationFailover + MultiKeyTransactions + ShardOwnership"
+            specs: "ReplicationFailover.tla MultiKeyTransactions.tla ShardOwnership.tla"
+          - suite_id: 2
+            suite_name: "Exhaustive 61.9M-State TenantIsolation"
+            specs: "TenantIsolation.tla"
+
+    steps:
+      - name: Checkout NakedKV
+        uses: actions/checkout@v4
+
+      - name: Cache TLA+ Tools JAR
+        uses: actions/cache@v4
+        with:
+          path: ~/tla-cache
+          key: nakedkv-tla-v1
+
+      - name: Run Exhaustive TLC Model Check
+        run: |
+          mkdir -p "$HOME/tla-cache"
+          if [[ ! -f "$HOME/tla-cache/tla2tools.jar" ]]; then
+            curl -fsSL -o "$HOME/tla-cache/tla2tools.jar" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          fi
+          cd verification/tla
+          for spec in ${{ matrix.specs }}; do
+            echo "=== Running TLC on ${spec} ==="
+            java -XX:+UseParallelGC -cp "$HOME/tla-cache/tla2tools.jar" tlc2.TLC -workers auto -cleanup "${spec}"
+          done
+
+  baremetal-and-differential-suite:
+    name: Bare-Metal x86-64 (ELF Zero-OS Audit, VirtIO, Intel e1000+NUMA+VT-d, 2-Node Cluster & Redis Diff)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout NakedKV
+        uses: actions/checkout@v4
+
+      - name: Install QEMU x86-64, OVMF UEFI, GRUB2 Multiboot2 & Redis
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -33,27 +148,24 @@ jobs:
             mtools \
             redis-server \
             redis-tools \
-            default-jre-headless \
             unzip \
             curl \
             ca-certificates \
             python3
           sudo systemctl stop redis-server || true
 
-      - name: Cache Alire Toolchains, GNATprove & TLA+ Tools
+      - name: Cache Alire Native & Bare-Metal x86_64-elf Toolchains
         uses: actions/cache@v4
         with:
           path: |
             ~/.local/bin/alr
             ~/.local/share/alire
-            ~/.alire
-            ~/tla-cache
-          key: nakedkv-linux-toolchains-v1
+          key: nakedkv-x86-64-elf-toolchains-v1
 
-      - name: Install Alire, GNAT Native, GNAT x86_64-elf, GPRbuild, GNATprove & TLC
+      - name: Install Alire, GNAT Native, GPRbuild & Freestanding GNAT x86_64-elf
         run: |
-          mkdir -p "$HOME/.local/bin" "$HOME/tla-cache"
-          export PATH="$HOME/.local/bin:$HOME/.alire/bin:$PATH"
+          mkdir -p "$HOME/.local/bin"
+          export PATH="$HOME/.local/bin:$PATH"
 
           if [[ ! -x "$HOME/.local/bin/alr" ]]; then
             curl -fsSL -o /tmp/alr.zip \
@@ -62,7 +174,6 @@ jobs:
             cp /tmp/alr-unpack/bin/alr "$HOME/.local/bin/alr"
             chmod +x "$HOME/.local/bin/alr"
           fi
-          alr --version
 
           if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" 2>/dev/null | grep -q .; then
             alr -n toolchain --select gnat_native=14.2.1 gprbuild || alr -n toolchain --select gnat_native gprbuild
@@ -70,27 +181,42 @@ jobs:
           if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" 2>/dev/null | grep -q .; then
             alr -n toolchain --select gnat_x86_64_elf
           fi
-          if [[ ! -x "$HOME/.alire/bin/gnatprove" ]]; then
-            alr -n install --prefix="$HOME/.alire" gnatprove=14.1.1 || alr -n install --prefix="$HOME/.alire" gnatprove
-          fi
 
-          if [[ ! -f "$HOME/tla-cache/tla2tools.jar" ]]; then
-            curl -fsSL -o "$HOME/tla-cache/tla2tools.jar" \
-              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          fi
-
-      - name: Execute All 11 Mandatory NakedKV Quality Gates (Formal + Bare-Metal)
+      - name: Build Minimal Runtime, Host Tests (12,548), Redis Diff (86/86) & Scientific Suite
         run: |
-          export PATH="$HOME/.local/bin:$HOME/.alire/bin:$PATH"
-          export TLA_JAR="$HOME/tla-cache/tla2tools.jar"
-          ./tools/ci_verify_all.sh
+          GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+          GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
+          export PATH="${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${PATH}"
 
-      - name: Upload Signed Bare-Metal Appliance ISO & Formal Proof Report
+          ./tools/build_rts.sh
+
+          gprbuild -P tests/nakedkv_host_tests.gpr -j0
+          ./tests/bin/test_nakedkv_suite
+          ./tests/bin/reference_cloud_demo
+
+          python3 ./tests/differential_redis_test.py
+
+          gprbuild -P benchmarks/nakedkv_bench.gpr -j0
+          ./benchmarks/bin/host_engine_bench
+          ./benchmarks/bin/multicore_and_101tenant_bench | tail -n 12
+
+      - name: Build Signed Bare-Metal ELF64 + Zero-OS Audit + Boot VirtIO, Intel e1000+NUMA+VT-d & 2-Node Cluster
+        run: |
+          GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
+          GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
+          export PATH="${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${PATH}"
+
+          ./tools/build_baremetal.sh
+          python3 ./tools/test_baremetal_qemu.py
+          python3 ./tools/test_baremetal_e1000_numa.py
+          python3 ./control-plane/nakedkv_cloud_pilot.py
+
+      - name: Upload Signed Bare-Metal Appliance Images (nakedkv.elf & nakedkv.iso)
         uses: actions/upload-artifact@v4
         with:
-          name: nakedkv-baremetal-appliance-and-proofs
+          name: nakedkv-signed-baremetal-iso
           path: |
             boot/build/nakedkv.elf
             boot/build/nakedkv.elf.manifest
             boot/build/nakedkv.iso
-            verification/spark/obj/gnatprove/gnatprove.out
+            boot/build/nakedkv_node2.iso

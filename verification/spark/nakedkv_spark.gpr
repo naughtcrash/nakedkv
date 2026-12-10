@@ -28,6 +28,7 @@ project NakedKV_SPARK is
         ("--level=2",
          "--prover=z3,cvc5,altergo",
          "--timeout=15",
+         "--counterexamples=off",
          "--warnings=continue");
    end Prove;
 
