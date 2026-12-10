@@ -8,6 +8,7 @@ with Interfaces;         use Interfaces;
 with NakedKV_Types;      use NakedKV_Types;
 with NakedKV_Crypto;     use NakedKV_Crypto;
 with NakedKV_VirtIO_Net; use NakedKV_VirtIO_Net;
+with NakedKV_NIC;        use NakedKV_NIC;
 with NakedKV_Workers;    use NakedKV_Workers;
 with NakedKV_Mgmt;       use NakedKV_Mgmt;
 
@@ -30,5 +31,10 @@ package NakedKV_Bare_Net is
       Mgmt      : in out Mgmt_State;
       Now_Ticks : Tick_Type;
       Did_Work  : out Boolean);
+
+   --  TCP Retransmission (RTO) & Idle Connection Timeout Reclamation (Section 14)
+   procedure Sweep_Network_Timers
+     (Inst      : in out NakedKV_Instance;
+      Now_Ticks : Tick_Type);
 
 end NakedKV_Bare_Net;

@@ -22,18 +22,24 @@ package body NakedKV_Bare_Net is
    type Port_Role is (Port_Data_Plain, Port_Mgmt_Signed, Port_Data_AEAD);
 
    type TCP_Connection is record
-      State      : TCP_State            := TCP_Closed;
-      Role       : Port_Role            := Port_Data_Plain;
-      Local_Port : Unsigned_16          := Default_RESP_Port;
-      Peer_MAC   : MAC_Address          := (others => 0);
-      Peer_IP    : IPv4_Addr            := (others => 0);
-      Peer_Port  : Unsigned_16          := 0;
-      Rcv_Nxt    : Unsigned_32          := 0;
-      Snd_Nxt    : Unsigned_32          := 16#4E4B_5600#;
-      Session    : Session_Context      := Unauthenticated_Session;
-      AEAD_Chan  : AEAD_Channel_Context := Empty_AEAD_Channel;
-      Rx_Buf     : Byte_Array (1 .. Max_Rx_Stream) := (others => 0);
-      Rx_Len     : Natural              := 0;
+      State       : TCP_State            := TCP_Closed;
+      Role        : Port_Role            := Port_Data_Plain;
+      Local_Port  : Unsigned_16          := Default_RESP_Port;
+      Peer_MAC    : MAC_Address          := (others => 0);
+      Peer_IP     : IPv4_Addr            := (others => 0);
+      Peer_Port   : Unsigned_16          := 0;
+      Rcv_Nxt     : Unsigned_32          := 0;
+      Snd_Nxt     : Unsigned_32          := 16#4E4B_5600#;
+      Last_Active : Tick_Type            := 0;
+      Unacked_Seq : Unsigned_32          := 0;
+      Unacked_Len : Natural              := 0;
+      RTO_Tick    : Tick_Type            := 0;
+      Retries     : Natural              := 0;
+      Unacked_Buf : Byte_Array (1 .. 1400) := (others => 0);
+      Session     : Session_Context      := Unauthenticated_Session;
+      AEAD_Chan   : AEAD_Channel_Context := Empty_AEAD_Channel;
+      Rx_Buf      : Byte_Array (1 .. Max_Rx_Stream) := (others => 0);
+      Rx_Len      : Natural              := 0;
    end record;
 
    Conns : array (1 .. Max_TCP_Conns) of TCP_Connection;
@@ -218,7 +224,7 @@ package body NakedKV_Bare_Net is
       Tx (33 .. 38) := Rx (23 .. 28);
       Tx (39 .. 42) := Rx (29 .. 32);
 
-      Transmit_Frame (Tx, 42, Sent);
+      NIC_Transmit_Frame (Tx, 42, Sent);
    end Handle_ARP;
 
    procedure Send_IPv4_Packet
@@ -263,7 +269,7 @@ package body NakedKV_Bare_Net is
          end loop;
       end if;
 
-      Transmit_Frame (Tx (1 .. Eth_Len), Eth_Len, Sent);
+      NIC_Transmit_Frame (Tx (1 .. Eth_Len), Eth_Len, Sent);
    end Send_IPv4_Packet;
 
    procedure Send_TCP_Segment
@@ -615,6 +621,7 @@ package body NakedKV_Bare_Net is
       Dst_Port : Unsigned_16;
       P_Role   : Port_Role;
       Seq_Num  : Unsigned_32;
+      Ack_Num  : Unsigned_32;
       Hdr_Len  : Natural;
       Flags    : Byte;
       Slot     : Natural := 0;
@@ -638,6 +645,7 @@ package body NakedKV_Bare_Net is
       end if;
 
       Seq_Num := Get_BE32 (Seg, Seg'First + 4);
+      Ack_Num := Get_BE32 (Seg, Seg'First + 8);
       Hdr_Len := Natural (Shift_Right (Seg (Seg'First + 12), 4)) * 4;
       Flags   := Seg (Seg'First + 13);
 
@@ -674,18 +682,25 @@ package body NakedKV_Bare_Net is
          end if;
 
          Conns (Slot) :=
-           (State      => TCP_Established,
-            Role       => P_Role,
-            Local_Port => Dst_Port,
-            Peer_MAC   => Src_MAC,
-            Peer_IP    => Src_IP,
-            Peer_Port  => Src_Port,
-            Rcv_Nxt    => Seq_Num + 1,
-            Snd_Nxt    => Unsigned_32 (Read_TSC and 16#7FFF_FFFF#),
-            Session    => Unauthenticated_Session,
-            AEAD_Chan  => Empty_AEAD_Channel,
-            Rx_Buf     => (others => 0),
-            Rx_Len     => 0);
+           (State       => TCP_Established,
+            Role        => P_Role,
+            Local_Port  => Dst_Port,
+            Peer_MAC    => Src_MAC,
+            Peer_IP     => Src_IP,
+            Peer_Port   => Src_Port,
+            Rcv_Nxt     => Seq_Num + 1,
+            Snd_Nxt     => Unsigned_32 (Read_TSC and 16#7FFF_FFFF#),
+            Last_Active => Now_Ticks,
+            Unacked_Seq => 0,
+            Unacked_Len => 0,
+            RTO_Tick    => 0,
+            Retries     => 0,
+            Unacked_Buf => (others => 0),
+            Session     => Unauthenticated_Session,
+            AEAD_Chan   => Empty_AEAD_Channel,
+            Rx_Buf      => (others => 0),
+            Rx_Len      => 0);
+         Conns (Slot).Session.Conn_ID := Slot;
 
          Send_TCP_Segment
            (Dst_MAC  => Src_MAC,
@@ -713,6 +728,16 @@ package body NakedKV_Bare_Net is
       if (Flags and TCP_RST) /= 0 then
          Release_Conn_Slot (Inst, Slot);
          return;
+      end if;
+
+      Conns (Slot).Last_Active := Now_Ticks;
+      if (Flags and TCP_ACK) /= 0 and then Conns (Slot).Unacked_Len > 0 then
+         if (Ack_Num - Conns (Slot).Unacked_Seq) >= Unsigned_32 (Conns (Slot).Unacked_Len)
+           and then (Ack_Num - Conns (Slot).Unacked_Seq) < 16#8000_0000#
+         then
+            Conns (Slot).Unacked_Len := 0;
+            Conns (Slot).Retries     := 0;
+         end if;
       end if;
 
       --  2. Payload Processing
@@ -763,6 +788,11 @@ package body NakedKV_Bare_Net is
             end if;
 
             if Tx_Len > 0 then
+               Conns (Slot).Unacked_Seq := Conns (Slot).Snd_Nxt;
+               Conns (Slot).Unacked_Len := Tx_Len;
+               Conns (Slot).Unacked_Buf (1 .. Tx_Len) := Tx_Out (1 .. Tx_Len);
+               Conns (Slot).RTO_Tick    := Now_Ticks + 250;
+               Conns (Slot).Retries     := 0;
                Send_TCP_Segment
                  (Src_MAC, Src_IP, Dst_Port, Src_Port,
                   Conns (Slot).Snd_Nxt, Conns (Slot).Rcv_Nxt,
@@ -799,7 +829,7 @@ package body NakedKV_Bare_Net is
       Eth_Type  : Unsigned_16;
    begin
       Did_Work := False;
-      Poll_Receive_Frame (Frame, Frame_Len, Got_Frame);
+      NIC_Poll_Receive_Frame (Frame, Frame_Len, Got_Frame);
       if not Got_Frame or else Frame_Len < 14 then
          return;
       end if;
@@ -851,5 +881,56 @@ package body NakedKV_Bare_Net is
          end;
       end if;
    end Poll_And_Process_Packet;
+
+   procedure Sweep_Network_Timers
+     (Inst      : in out NakedKV_Instance;
+      Now_Ticks : Tick_Type)
+   is
+      TCP_FIN : constant Byte := 16#01#;
+      TCP_PSH : constant Byte := 16#08#;
+      TCP_ACK : constant Byte := 16#10#;
+      Empty_D : constant Byte_Array (1 .. 1) := (others => 0);
+   begin
+      for I in Conns'Range loop
+         if Conns (I).State = TCP_Established then
+            --  1. Unacknowledged TCP Payload Retransmission (Exponential RTO Backoff)
+            if Conns (I).Unacked_Len > 0 and then Now_Ticks >= Conns (I).RTO_Tick then
+               if Conns (I).Retries >= 5 then
+                  Release_Conn_Slot (Inst, I);
+               else
+                  Send_TCP_Segment
+                    (Dst_MAC  => Conns (I).Peer_MAC,
+                     Dst_IP   => Conns (I).Peer_IP,
+                     Src_Port => Conns (I).Local_Port,
+                     Dst_Port => Conns (I).Peer_Port,
+                     Seq_Num  => Conns (I).Unacked_Seq,
+                     Ack_Num  => Conns (I).Rcv_Nxt,
+                     Flags    => TCP_ACK or TCP_PSH,
+                     Data     => Conns (I).Unacked_Buf (1 .. Conns (I).Unacked_Len),
+                     Data_Len => Conns (I).Unacked_Len);
+                  Conns (I).Retries  := Conns (I).Retries + 1;
+                  Conns (I).RTO_Tick :=
+                    Now_Ticks + Unsigned_64 (250 * (2 ** Conns (I).Retries));
+               end if;
+
+            --  2. Idle TCP Connection Timeout Reclamation (60,000 ms)
+            elsif Now_Ticks > Conns (I).Last_Active
+              and then Now_Ticks - Conns (I).Last_Active > 60_000
+            then
+               Send_TCP_Segment
+                 (Dst_MAC  => Conns (I).Peer_MAC,
+                  Dst_IP   => Conns (I).Peer_IP,
+                  Src_Port => Conns (I).Local_Port,
+                  Dst_Port => Conns (I).Peer_Port,
+                  Seq_Num  => Conns (I).Snd_Nxt,
+                  Ack_Num  => Conns (I).Rcv_Nxt,
+                  Flags    => TCP_FIN or TCP_ACK,
+                  Data     => Empty_D,
+                  Data_Len => 0);
+               Release_Conn_Slot (Inst, I);
+            end if;
+         end if;
+      end loop;
+   end Sweep_Network_Timers;
 
 end NakedKV_Bare_Net;

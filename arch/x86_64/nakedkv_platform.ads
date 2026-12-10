@@ -20,6 +20,8 @@ package NakedKV_Platform is
       Has_TSC            : Boolean     := False;
       Has_RdRand         : Boolean     := False;
       Has_NX_WX          : Boolean     := False;
+      Has_IOMMU          : Boolean     := False;
+      IOMMU_Phys_Base    : Unsigned_64 := 0;
       Boot_Node_ID       : Positive    := 1;
       Entropy_Seed       : Unsigned_64 := 0;
       LAPIC_Phys_Base    : Unsigned_64 := 16#FEE0_0000#;
@@ -31,6 +33,7 @@ package NakedKV_Platform is
 
    --  Live Per-Core Hardware Telemetry (written concurrently by each physical/QEMU core!)
    Core_HW_LAPIC_ID : Core_LAPIC_Array   := (others => 0) with Volatile;
+   Core_NUMA_Node   : array (Core_ID) of Natural := (others => 0) with Volatile;
    Core_Online_Flag : array (Core_ID) of Unsigned_8 := (others => 0) with Volatile;
    Core_Loop_Ticks  : Core_Counter_Array := (others => 0) with Volatile;
    Core_Tasks_Exec  : Core_Counter_Array := (others => 0) with Volatile;

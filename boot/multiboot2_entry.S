@@ -101,12 +101,12 @@ _start:
     xorl %ecx, %ecx
 1:
     movl %ebx, %eax
-    cmpl $1792, %ecx
+    cmpl $1024, %ecx
     jb   2f
-    orl  $0x9B, %eax                /* 3.5..4.0 GiB: Uncached MMIO Huge Page */
+    orl  $0x9B, %eax                /* 2.0..4.0 GiB: Uncached PCI/APIC/IOMMU MMIO Huge Page */
     jmp  3f
 2:
-    orl  $0x83, %eax                /* 0..3.5 GiB: WB RAM Huge Page */
+    orl  $0x83, %eax                /* 0..2.0 GiB: WB RAM Huge Page */
 3:
     movl %eax, (%edi)
     movl %esi, 4(%edi)              /* Set NX bit 63 on all 2MiB data/MMIO regions! */

@@ -14,6 +14,7 @@ with NakedKV_Serial;     use NakedKV_Serial;
 with NakedKV_Platform;   use NakedKV_Platform;
 with NakedKV_PCI;        use NakedKV_PCI;
 with NakedKV_VirtIO_Net; use NakedKV_VirtIO_Net;
+with NakedKV_NIC;        use NakedKV_NIC;
 with NakedKV_Watchdog;   use NakedKV_Watchdog;
 with NakedKV_Bare_Net;   use NakedKV_Bare_Net;
 
@@ -181,7 +182,7 @@ package body NakedKV_Kernel is
 
    procedure Kernel_Main is
       HW_Info      : Hardware_Info;
-      NIC_PCI      : VirtIO_NIC_Info;
+      NIC_PCI      : PCI_NIC_Info;
       PCI_Total    : Natural;
       PCI_Net_Cnt  : Natural;
       NIC_MAC      : MAC_Address := (others => 0);
@@ -195,6 +196,7 @@ package body NakedKV_Kernel is
       Active_Cores : Active_Core_Count;
       My_Node      : Node_ID;
       Watchdog_Cnt : Unsigned_32 := 0;
+      Idle_Streak  : Natural     := 0;
    begin
       Init_COM1;
       Boot_TSC := Read_TSC;
@@ -202,8 +204,8 @@ package body NakedKV_Kernel is
       Put_Line ("================================================================");
       Put_Line (" NakedKV -- Formally Verified Bare-Metal In-Memory Database");
       Put_Line (" Tagline : No OS. Just data.");
-      Put_Line (" Version : 0.2.0-M0..M15");
-      Put_Line (" Runtime : NakedKV Zero-Footprint x86_64-elf RTS v1.1 (Ring 0)");
+      Put_Line (" Version : 0.3.0-M0..M15");
+      Put_Line (" Runtime : NakedKV Zero-Footprint x86_64-elf RTS v1.2 (Ring 0)");
       Put_Line ("================================================================");
 
       Init_IDT;
@@ -242,6 +244,11 @@ package body NakedKV_Kernel is
       else
          Put_Line ("[SEC ] Hardware Page Security : CR0.WP + Stack Guard Pages Active");
       end if;
+      if HW_Info.Has_IOMMU then
+         Put_String ("[SEC ] IOMMU (Intel VT-d)     : ACPI DMAR DRHD Discovered @ ");
+         Put_Hex_64 (HW_Info.IOMMU_Phys_Base);
+         Put_Line ("");
+      end if;
       Put_Line ("[SEC ] Hardware Watchdog      : IB700 Armed (Port 0x443)");
 
       Init_Frame_Allocator (Global_Page_Alloc, HW_Info.Usable_RAM_Bytes);
@@ -257,7 +264,7 @@ package body NakedKV_Kernel is
       Print_Hex_Prefix_8 (Server_PK);
       Put_Line ("...");
 
-      Enumerate_And_Enable_VirtIO_Net (NIC_PCI, PCI_Total, PCI_Net_Cnt);
+      Enumerate_And_Enable_NIC (NIC_PCI, PCI_Total, PCI_Net_Cnt);
       Put_String ("[PCI ] Total PCI Devices      : ");
       Put_U64 (Unsigned_64 (PCI_Total));
       Put_String (", Network Controllers: ");
@@ -265,19 +272,24 @@ package body NakedKV_Kernel is
       Put_Line ("");
 
       if NIC_PCI.Found then
-         Init_VirtIO_Net (NIC_PCI.IO_Base, NIC_MAC, NIC_Ready);
+         Init_Active_NIC (NIC_PCI, NIC_MAC, NIC_Ready);
          if NIC_Ready then
             Init_Network_Stack (NIC_MAC, Appliance_Identity_Seed, Default_Appliance_IP);
-            Put_String ("[NET ] VirtIO-Net DMA Online  : IO=");
-            Put_Hex_32 (Unsigned_32 (NIC_PCI.IO_Base));
+            if NIC_PCI.Kind = NIC_Intel_E1000 then
+               Put_String ("[NET ] Intel e1000 GbE Online : MMIO=");
+               Put_Hex_64 (NIC_PCI.MMIO_Base);
+            else
+               Put_String ("[NET ] VirtIO-Net DMA Online  : IO=");
+               Put_Hex_32 (Unsigned_32 (NIC_PCI.IO_Base));
+            end if;
             Put_String (" MAC=");
             Print_MAC (NIC_MAC);
-            Put_Line (" IPv4=10.0.2.15 (:6379 RESP2, :6380 Signed-Mgmt, :6381 AEAD-TLS)");
+            Put_Line (" IPv4=10.0.2.15 (:6379 RESP2/3, :6380 Signed-Mgmt, :6381 AEAD-TLS)");
          else
-            Put_Line ("[NET ] WARNING: VirtIO-Net virtqueue initialization failed");
+            Put_Line ("[NET ] WARNING: NIC DMA ring initialization failed");
          end if;
       else
-         Put_Line ("[NET ] No VirtIO-Net PCI device attached (serial-only mode)");
+         Put_Line ("[NET ] No supported PCI NIC attached (serial-only mode)");
       end if;
 
       Boot_Application_Processors (HW_Info);
@@ -289,6 +301,8 @@ package body NakedKV_Kernel is
          Put_U64 (Unsigned_64 (C));
          Put_String (" : HW_LAPIC_ID=");
          Put_U64 (Unsigned_64 (Core_HW_LAPIC_ID (C)));
+         Put_String (" NUMA=");
+         Put_U64 (Unsigned_64 (Core_NUMA_Node (C)));
          Put_String (" Boot_TSC=");
          Put_U64 (Core_Last_TSC (C));
          Put_Line ("");
@@ -335,24 +349,50 @@ package body NakedKV_Kernel is
 
       loop
          declare
-            Net_Work : Boolean;
+            Net_Work : Boolean := False;
+            Any_Work : Boolean := False;
             Now_Ms   : constant Tick_Type := (Read_TSC - Boot_TSC) / 2_000_000;
          begin
             if NIC_Ready then
                for Drain in 1 .. 4 loop
                   pragma Unreferenced (Drain);
                   Poll_And_Process_Packet (Global_Inst, Global_Mgmt, Now_Ms, Net_Work);
-                  exit when not Net_Work;
+                  if Net_Work then
+                     Any_Work := True;
+                  else
+                     exit;
+                  end if;
                end loop;
             end if;
             Poll_Serial_Console (Boot_TSC, HW_Info.Online_CPUs);
 
             Watchdog_Cnt := Watchdog_Cnt + 1;
+            if (Watchdog_Cnt and 16#3FFF#) = 0 then
+               if NIC_Ready then
+                  Sweep_Network_Timers (Global_Inst, Now_Ms);
+               end if;
+            end if;
             if (Watchdog_Cnt and 16#FFFF#) = 0 then
                Pet_Hardware_Watchdog;
             end if;
 
-            CPU_Pause;
+            --  Adaptive Energy-Aware Polling (Section 14 & 27):
+            --    Zero-delay spin under active bursts; multi-PAUSE backoff when idle.
+            if Any_Work then
+               Idle_Streak := 0;
+            else
+               if Idle_Streak < 1_024 then
+                  Idle_Streak := Idle_Streak + 1;
+               end if;
+               if Idle_Streak > 64 then
+                  for P in 1 .. 8 loop
+                     pragma Unreferenced (P);
+                     CPU_Pause;
+                  end loop;
+               else
+                  CPU_Pause;
+               end if;
+            end if;
          end;
       end loop;
    end Kernel_Main;

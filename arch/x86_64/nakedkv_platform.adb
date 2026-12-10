@@ -293,12 +293,132 @@ package body NakedKV_Platform is
       end if;
    end Parse_MADT;
 
+   LAPIC_To_NUMA : array (Unsigned_8) of Natural := (others => 0);
+
+   --  Parse ACPI SRAT ("SRAT") for Multi-Socket NUMA Proximity Domains (Section 5 & 15)
+   procedure Parse_SRAT (SRAT_Phys : Unsigned_64; Info : in out Hardware_Info) is
+      Total_Len  : constant Unsigned_32 := Mem_Read_32 (SRAT_Phys + 4);
+      Offset     : Unsigned_64          := 48;
+      Max_Domain : Natural              := 0;
+      Found_Dom  : Boolean              := False;
+   begin
+      if Total_Len < 48 or else Total_Len > 32_768 then
+         return;
+      end if;
+
+      while Offset + 2 <= Unsigned_64 (Total_Len) loop
+         declare
+            Sub_Type : constant Unsigned_8 := Mem_Read_8 (SRAT_Phys + Offset);
+            Sub_Len  : constant Unsigned_8 := Mem_Read_8 (SRAT_Phys + Offset + 1);
+         begin
+            exit when Sub_Len < 2 or else Offset + Unsigned_64 (Sub_Len) > Unsigned_64 (Total_Len);
+
+            --  Type 0: Processor Local APIC/SAPIC Affinity Structure (16 bytes)
+            if Sub_Type = 0 and then Sub_Len >= 16 then
+               declare
+                  Prox_Lo : constant Unsigned_8  := Mem_Read_8 (SRAT_Phys + Offset + 2);
+                  APIC_ID : constant Unsigned_8  := Mem_Read_8 (SRAT_Phys + Offset + 3);
+                  Flags   : constant Unsigned_32 := Mem_Read_32 (SRAT_Phys + Offset + 4);
+                  Dom     : constant Natural     := Natural (Prox_Lo and 16#0F#);
+               begin
+                  if (Flags and 16#01#) /= 0 then
+                     LAPIC_To_NUMA (APIC_ID) := Dom;
+                     Found_Dom := True;
+                     if Dom > Max_Domain then
+                        Max_Domain := Dom;
+                     end if;
+                  end if;
+               end;
+
+            --  Type 1: Memory Affinity Structure (40 bytes)
+            elsif Sub_Type = 1 and then Sub_Len >= 40 then
+               declare
+                  Dom   : constant Natural :=
+                    Natural (Mem_Read_32 (SRAT_Phys + Offset + 2) and 16#0F#);
+                  Flags : constant Unsigned_32 := Mem_Read_32 (SRAT_Phys + Offset + 28);
+               begin
+                  if (Flags and 16#01#) /= 0 then
+                     Found_Dom := True;
+                     if Dom > Max_Domain then
+                        Max_Domain := Dom;
+                     end if;
+                  end if;
+               end;
+            end if;
+
+            Offset := Offset + Unsigned_64 (Sub_Len);
+         end;
+      end loop;
+
+      if Found_Dom then
+         Info.NUMA_Nodes := Max_Domain + 1;
+      end if;
+   end Parse_SRAT;
+
+   --  Parse ACPI DMAR ("DMAR") for Intel VT-d IOMMU DMA Remapping Units (Section 17)
+   procedure Parse_DMAR (DMAR_Phys : Unsigned_64; Info : in out Hardware_Info) is
+      Total_Len : constant Unsigned_32 := Mem_Read_32 (DMAR_Phys + 4);
+      Offset    : Unsigned_64          := 48;
+   begin
+      if Total_Len < 48 or else Total_Len > 32_768 then
+         return;
+      end if;
+
+      while Offset + 4 <= Unsigned_64 (Total_Len) loop
+         declare
+            R_Type : constant Unsigned_16 := Mem_Read_16 (DMAR_Phys + Offset);
+            R_Len  : constant Unsigned_16 := Mem_Read_16 (DMAR_Phys + Offset + 2);
+         begin
+            exit when R_Len < 4 or else Offset + Unsigned_64 (R_Len) > Unsigned_64 (Total_Len);
+            --  Type 0: DRHD (DMA Remapping Hardware Unit Definition)
+            if R_Type = 0 and then R_Len >= 16 then
+               declare
+                  Reg_Base : constant Unsigned_64 := Mem_Read_64 (DMAR_Phys + Offset + 8);
+               begin
+                  if Reg_Base /= 0 then
+                     Info.Has_IOMMU       := True;
+                     Info.IOMMU_Phys_Base := Reg_Base;
+                     --  Quiesce any pre-boot UEFI VT-d DMA translation (GSTS.TES bit 31)
+                     --  so bare-metal Ring-0 identity-mapped NIC DMA rings are not blocked
+                     --  by reclaimed UEFI firmware root/context tables.
+                     declare
+                        GSTS : constant Unsigned_32 := MMIO_Read_32 (Reg_Base + 16#1C#);
+                     begin
+                        if (GSTS and 16#8000_0000#) /= 0 then
+                           MMIO_Write_32 (Reg_Base + 16#18#, GSTS and 16#16FF_FFFF#);
+                           for Spin in 1 .. 10_000 loop
+                              pragma Unreferenced (Spin);
+                              exit when (MMIO_Read_32 (Reg_Base + 16#1C#) and 16#8000_0000#) = 0;
+                              CPU_Pause;
+                           end loop;
+                        end if;
+                     end;
+                     return;
+                  end if;
+               end;
+            end if;
+            Offset := Offset + Unsigned_64 (R_Len);
+         end;
+      end loop;
+   end Parse_DMAR;
+
+   procedure Bind_Core_NUMA_Topology is
+   begin
+      if Discovered_Count >= 1 then
+         for C in 0 .. Core_ID (Discovered_Count - 1) loop
+            Core_NUMA_Node (C) := LAPIC_To_NUMA (Discovered_LAPICs (C));
+         end loop;
+      end if;
+   end Bind_Core_NUMA_Topology;
+
    procedure Parse_ACPI_From_RSDP (RSDP_Phys : Unsigned_64; Info : in out Hardware_Info) is
       Rev       : constant Unsigned_8  := Mem_Read_8 (RSDP_Phys + 15);
       RSDT_Phys : constant Unsigned_32 := Mem_Read_32 (RSDP_Phys + 16);
       RSDT_Len  : Unsigned_32;
       Entries   : Natural;
    begin
+      LAPIC_To_NUMA := (others => 0);
+
       --  Prefer 64-bit XSDT when ACPI 2.0+ Revision >= 2 is present (UEFI servers)
       if Rev >= 2 then
          declare
@@ -318,11 +438,14 @@ package body NakedKV_Platform is
                            if Match_Sig_4 (Tbl_Phys, "APIC") then
                               Parse_MADT (Tbl_Phys, Info);
                            elsif Match_Sig_4 (Tbl_Phys, "SRAT") then
-                              Info.NUMA_Nodes := 2;
+                              Parse_SRAT (Tbl_Phys, Info);
+                           elsif Match_Sig_4 (Tbl_Phys, "DMAR") then
+                              Parse_DMAR (Tbl_Phys, Info);
                            end if;
                         end if;
                      end;
                   end loop;
+                  Bind_Core_NUMA_Topology;
                   return;
                end if;
             end if;
@@ -348,12 +471,14 @@ package body NakedKV_Platform is
                if Match_Sig_4 (Tbl_Phys, "APIC") then
                   Parse_MADT (Tbl_Phys, Info);
                elsif Match_Sig_4 (Tbl_Phys, "SRAT") then
-                  --  NUMA System Resource Affinity Table detected
-                  Info.NUMA_Nodes := 2;
+                  Parse_SRAT (Tbl_Phys, Info);
+               elsif Match_Sig_4 (Tbl_Phys, "DMAR") then
+                  Parse_DMAR (Tbl_Phys, Info);
                end if;
             end if;
          end;
       end loop;
+      Bind_Core_NUMA_Topology;
    end Parse_ACPI_From_RSDP;
 
    ---------------------------------------------------------------------------

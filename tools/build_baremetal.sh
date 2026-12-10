@@ -89,6 +89,8 @@ ADA_UNITS=(
   "${REPO_ROOT}/metrics/nakedkv_metrics.adb"
   "${REPO_ROOT}/memory/nakedkv_memory.adb"
   "${REPO_ROOT}/engine/nakedkv_engine.adb"
+  "${REPO_ROOT}/engine/nakedkv_structures.adb"
+  "${REPO_ROOT}/engine/nakedkv_pubsub.adb"
   "${REPO_ROOT}/protocol/nakedkv_resp.adb"
   "${REPO_ROOT}/replication/nakedkv_replication.adb"
   "${REPO_ROOT}/workers/nakedkv_workers.adb"
@@ -98,6 +100,8 @@ ADA_UNITS=(
   "${REPO_ROOT}/arch/x86_64/nakedkv_platform.adb"
   "${REPO_ROOT}/drivers/nakedkv_pci.adb"
   "${REPO_ROOT}/drivers/nakedkv_virtio_net.adb"
+  "${REPO_ROOT}/drivers/nakedkv_e1000.adb"
+  "${REPO_ROOT}/drivers/nakedkv_nic.adb"
   "${REPO_ROOT}/drivers/nakedkv_watchdog.adb"
   "${REPO_ROOT}/network/nakedkv_bare_net.adb"
   "${REPO_ROOT}/boot/nakedkv_kernel.adb"
@@ -127,6 +131,11 @@ echo "[BARE-METAL] Linking standalone W^X ELF64 machine image (nakedkv.elf)..."
 echo "[BARE-METAL] Verifying Multiboot2 header compliance..."
 x86_64-elf-grub-file --is-x86-multiboot2 "${BUILD_DIR}/nakedkv.elf"
 echo "  -> Multiboot2 header VALID."
+
+if [[ -x "${REPO_ROOT}/tests/bin/nakedkv_image_signer" ]]; then
+  "${REPO_ROOT}/tests/bin/nakedkv_image_signer" \
+    "${BUILD_DIR}/nakedkv.elf" 2 "${BUILD_DIR}/nakedkv.elf.manifest"
+fi
 
 build_node_iso() {
   local node_id="$1"
