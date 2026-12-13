@@ -1,0 +1,80 @@
+with "../vendor/nakedcore/nakedcore.gpr";
+
+project NakedKV_Baremetal is
+
+   Out_Prefix := "build";
+   case NakedCore.Arch is
+      when "x86_64"  => Out_Prefix := "build";
+      when "aarch64" => Out_Prefix := "build/aarch64";
+   end case;
+
+   Arch_Ext_Dirs := ();
+   case NakedCore.Arch is
+      when "x86_64"  => Arch_Ext_Dirs := ("../arch/x86_64");
+      when "aarch64" => Arch_Ext_Dirs := ("../arch/aarch64");
+   end case;
+
+   for Languages use ("Ada");
+
+   for Source_Dirs use
+     ("../tenancy",
+      "../crypto",
+      "../crypto/sparknacl",
+      "../auth",
+      "../sharding",
+      "../scheduler",
+      "../metrics",
+      "../memory",
+      "../engine",
+      "../protocol",
+      "../replication",
+      "../workers",
+      "../management",
+      "../drivers",
+      "../network",
+      ".")
+     & Arch_Ext_Dirs;
+
+   for Object_Dir use Out_Prefix & "/obj";
+   for Exec_Dir use Out_Prefix;
+   for Main use ("nakedkv_main.adb");
+
+   package Builder is
+      for Executable ("nakedkv_main.adb") use "nakedkv.elf";
+   end Builder;
+
+   Arch_Ada_Switches := ();
+   case NakedCore.Arch is
+      when "x86_64"  => Arch_Ada_Switches := ("-mno-red-zone");
+      when "aarch64" => Arch_Ada_Switches := ();
+   end case;
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022",
+         "-gnatwJ",
+         "-O2",
+         "-fno-pic",
+         "-fno-pie",
+         "-ffunction-sections",
+         "-fdata-sections")
+        & Arch_Ada_Switches;
+   end Compiler;
+
+   package Binder is
+      for Default_Switches ("Ada") use ("-minimal");
+   end Binder;
+
+   package Linker is
+      for Default_Switches ("Ada") use
+        ("-nostdlib",
+         "-no-pie",
+         "-Wl,-u,_start",
+         "-T", NakedCore.Linker_Script,
+         "-Wl,--gc-sections",
+         "-Wl,--build-id=none",
+         "-Wl,-Map=" & Project'Project_Dir & Out_Prefix & "/nakedkv.map");
+      for Trailing_Switches ("Ada") use ("-lgcc");
+   end Linker;
+
+end NakedKV_Baremetal;

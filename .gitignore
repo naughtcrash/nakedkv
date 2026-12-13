@@ -1,5 +1,6 @@
 # Build & tool artifacts
 **/obj/
+**/obj_*/
 **/obj_nacl/
 **/lib_nacl/
 **/bin/

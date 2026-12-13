@@ -1,4 +1,4 @@
-name: NakedKV 11-Gate Formal & Bare-Metal CI
+name: NakedKV 12-Gate Formal & Multi-Arch Bare-Metal CI
 
 on:
   push:
@@ -36,8 +36,10 @@ jobs:
             units: "nakedkv_mgmt.adb"
 
     steps:
-      - name: Checkout NakedKV
+      - name: Checkout NakedKV & NakedCore Submodule
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Cache Alire GNATprove Toolchain & Shard Why3 Proof Sessions
         uses: actions/cache@v4
@@ -104,8 +106,10 @@ jobs:
             specs: "TenantIsolation.tla"
 
     steps:
-      - name: Checkout NakedKV
+      - name: Checkout NakedKV & NakedCore Submodule
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Cache TLA+ Tools JAR
         uses: actions/cache@v4
@@ -127,19 +131,22 @@ jobs:
           done
 
   baremetal-and-differential-suite:
-    name: Bare-Metal x86-64 (ELF Zero-OS Audit, VirtIO, Intel e1000+NUMA+VT-d, 2-Node Cluster & Redis Diff)
+    name: Bare-Metal x86-64 & ARM64 (NakedCore Zero-OS Audit, VirtIO, Intel e1000+NUMA+VT-d, 2-Node Cluster & Redis Diff)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
     steps:
-      - name: Checkout NakedKV
+      - name: Checkout NakedKV & NakedCore Submodule
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
-      - name: Install QEMU x86-64, OVMF UEFI, GRUB2 Multiboot2 & Redis
+      - name: Install QEMU (x86-64 & ARM64), OVMF UEFI, GRUB2 Multiboot2 & Redis
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 \
+            qemu-system-arm \
             ovmf \
             grub-common \
             grub-pc-bin \
@@ -154,15 +161,15 @@ jobs:
             python3
           sudo systemctl stop redis-server || true
 
-      - name: Cache Alire Native & Bare-Metal x86_64-elf Toolchains
+      - name: Cache Alire Native & Bare-Metal x86_64-elf + aarch64-elf Toolchains
         uses: actions/cache@v4
         with:
           path: |
             ~/.local/bin/alr
             ~/.local/share/alire
-          key: nakedkv-x86-64-elf-toolchains-v1
+          key: nakedkv-multiarch-elf-toolchains-v2
 
-      - name: Install Alire, GNAT Native, GPRbuild & Freestanding GNAT x86_64-elf
+      - name: Install Alire, GNAT Native, GPRbuild & Freestanding GNAT x86_64-elf + aarch64-elf
         run: |
           mkdir -p "$HOME/.local/bin"
           export PATH="$HOME/.local/bin:$PATH"
@@ -181,14 +188,18 @@ jobs:
           if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_x86_64_elf*" 2>/dev/null | grep -q .; then
             alr -n toolchain --select gnat_x86_64_elf
           fi
+          if ! find "$HOME/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_aarch64_elf*" 2>/dev/null | grep -q .; then
+            alr -n toolchain --select gnat_aarch64_elf
+          fi
 
-      - name: Build Minimal Runtime, Host Tests (12,548), Redis Diff (86/86) & Scientific Suite
+      - name: Build NakedCore SMP Runtimes, Host Tests (12,548), Redis Diff (86/86) & Scientific Suite
         run: |
           GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
           GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
           export PATH="${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${PATH}"
 
-          ./tools/build_rts.sh
+          ./vendor/nakedcore/tools/build_rts.sh x86_64
+          ./vendor/nakedcore/tools/build_rts.sh aarch64
 
           gprbuild -P tests/nakedkv_host_tests.gpr -j0
           ./tests/bin/test_nakedkv_suite
@@ -200,23 +211,27 @@ jobs:
           ./benchmarks/bin/host_engine_bench
           ./benchmarks/bin/multicore_and_101tenant_bench | tail -n 12
 
-      - name: Build Signed Bare-Metal ELF64 + Zero-OS Audit + Boot VirtIO, Intel e1000+NUMA+VT-d & 2-Node Cluster
+      - name: Build Signed x86-64 & ARM64 Bare-Metal ELFs + Zero-OS Audit + Boot All 4 QEMU Suites
         run: |
           GNAT_NATIVE_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gnat_native*" | sort | tail -n 1)"
           GPRBUILD_DIR="$(find "${HOME}/.local/share/alire/toolchains" -maxdepth 1 -name "gprbuild*" | sort | tail -n 1)"
           export PATH="${GNAT_NATIVE_DIR}/bin:${GPRBUILD_DIR}/bin:${PATH}"
 
           ./tools/build_baremetal.sh
+          python3 ./tools/test_baremetal_aarch64.py
           python3 ./tools/test_baremetal_qemu.py
           python3 ./tools/test_baremetal_e1000_numa.py
           python3 ./control-plane/nakedkv_cloud_pilot.py
 
-      - name: Upload Signed Bare-Metal Appliance Images (nakedkv.elf & nakedkv.iso)
+      - name: Upload Signed Multi-Arch Bare-Metal Appliance Images (x86-64 & ARM64)
         uses: actions/upload-artifact@v4
         with:
-          name: nakedkv-signed-baremetal-iso
+          name: nakedkv-signed-baremetal-images
           path: |
             boot/build/nakedkv.elf
             boot/build/nakedkv.elf.manifest
             boot/build/nakedkv.iso
             boot/build/nakedkv_node2.iso
+            boot/build/aarch64/nakedkv.elf
+            boot/build/aarch64/nakedkv.elf.manifest
+            boot/build/aarch64/nakedkv.img

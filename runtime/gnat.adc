@@ -1,7 +1,0 @@
-pragma Restrictions (No_Exception_Propagation);
-pragma Restrictions (No_Finalization);
-pragma Restrictions (No_Tasking);
-pragma Restrictions (No_Protected_Types);
-pragma Restrictions (No_Delay);
-pragma Restrictions (No_Implicit_Heap_Allocations);
-pragma Discard_Names;

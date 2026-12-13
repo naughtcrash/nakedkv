@@ -16,7 +16,7 @@ Per Sections 9, 16, 17, 19, and 36, NakedKV makes explicit, verifiable security 
 2. **Network, Supply-Chain & Man-in-the-Middle Adversary:**
    - Sniffs, replays, or modifies packets on the management plane (`:6380`) or encrypted customer data plane (`:6381`), or attempts to install an unsigned or downgraded appliance ELF image (`VERIFYUPDATE`).
    - Mitigated by **Ed25519 signatures + strict 64-bit monotonic anti-replay nonces** on `:6380` (`Verify_Signed_Management_Request`), **Ed25519-signed SHA-256 ELF software update manifests with monotonic `Build_Seq > Installed_Seq` anti-rollback** (`Verify_Signed_Update_Manifest`, `tools/nakedkv_image_signer.adb`), and **X25519 ECDH + Ed25519 Server Identity Signature + HKDF-SHA256 + RFC 8439 `ChaCha20-Poly1305` AEAD** with directional 64-bit sequence numbers and immediate fail-closed TCP reset on Poly1305 MAC failure on `:6381`.
-   - Sends malformed, truncated, oversized, or fuzzed Ethernet/ARP/IPv4/TCP/RESP2/RESP3/AEAD packets attempting buffer overflow, integer overflow, or unauthenticated key access.
+   - Sends malformed, truncated, oversized, or fuzzed Ethernet/ARP/IPv4/TCP/RESP2/RESP3/AEAD packets attempting buffer overflow, integer overflow, or unauthenticated key access — parsed through `NakedCore`'s `SPARK_Mode => On` Ethernet/ARP/IPv4/ICMP/RFC 9293 TCP stack (`NakedCore.Networking.Stack` & `TCP`) and NakedKV's `SPARK_Mode => On` `RESP2`/`RESP3` streaming parser.
 3. **Split-Brain / Stale Primary Node:**
    - A partitioned or deposed primary node attempts to accept stale client writes or replicate stale records after failover.
    - Mitigated by formally verified monotonic `Min_Fencing_Token` and `Leadership_Epoch` gates (`NakedKV_Replication` + `ReplicationFailover.tla`).
@@ -27,27 +27,27 @@ Per Sections 9, 16, 17, 19, and 36, NakedKV makes explicit, verifiable security 
 2. **Plaintext Testing Port (`:6379`):**
    - Port `:6379` remains enabled alongside `:6381` AEAD solely for isolated private-network compatibility testing (`redis-cli`) per Section 3 (`Default data-plane port: 6379 for isolated testing; Production connections: authenticated TLS`). Production deployments must firewall `:6379` and expose only `:6381` (customer AEAD) and `:6380` (private control-plane VLAN).
 3. **Physical Hardware, Firmware & Active IOMMU Page-Table Enforcement:**
-   - NakedKV parses the ACPI `DMAR` table (`Parse_DMAR`), discovers the Intel VT-d `DRHD` hardware unit (`0xFED90000`), and safely quiesces stale pre-boot UEFI DMA remapping tables during Ring-0 handoff; full per-device IOMMU root/context second-level DMA page tables on physical server chipsets remain part of the M11 physical hardware hardening phase.
+   - `NakedCore` parses the ACPI `DMAR` table (`Parse_DMAR`) on `x86-64`, discovers the Intel VT-d `DRHD` hardware unit (`0xFED90000`), and safely quiesces stale pre-boot UEFI DMA remapping tables during Ring-0 handoff; full per-device IOMMU (`VT-d` / `ARM SMMUv3`) second-level DMA page tables on physical server chipsets remain part of the M11 physical hardware hardening phase.
 
 ---
 
-## 2. Hardware Memory & Watchdog Protections (`M10`)
+## 2. Hardware Memory & Watchdog Protections (`M10` via `NakedCore`)
 
-- **Strict Hardware `W^X` & Uncached MMIO Page Tables (`boot/multiboot2_entry.S`, `boot/linker.ld`):**
-  - Fine-grained 4 KiB PTEs (`boot_pt0..3`) with `IA32_EFER.NXE = 1` and `CR0.WP = 1`:
-    - `.boot` + `.text` (`0x100000 .. __rx_end`): **Read-Only + Executable (`RW=0, NX=0`)** — immutable even from Ring 0.
-    - `.rodata` (`__ro_start .. __ro_end`): **Read-Only + Non-Executable (`RW=0, NX=1`)**.
-    - `.data` + `.bss` + stacks (`__rw_start .. __rw_end`) + `0..2.0 GiB` RAM: **Read-Write + Non-Executable (`RW=1, NX=1`, WB)**.
-    - `2.0..4.0 GiB` (`0x8000_0000 .. 0xFFFF_FFFF`): **Uncached MMIO + Non-Executable (`PCD=1, PWT=1, RW=1, NX=1`)** covering PCIe 32-bit BARs (`Intel e1000`), IOAPIC, Intel VT-d `DMAR`, and Local APIC.
-- **Unmapped Guard Pages:** Physical page `0x0000_0000` (NULL dereference trap), `__bsp_guard_page` (below 256 KiB BSP stack), and `__ap_guard_page` (below AP stack arena) are unmapped (`Present = 0`).
-- **Zeroized Static Secondary Stack (`runtime/adainclude/s-secsta.adb`):** Zero dynamic heap; every released temporary secondary-stack frame is scrubbed to `0x00`.
-- **Hardware Watchdog (`drivers/nakedkv_watchdog.*`):** IB700 watchdog (`0x443`/`0x441`) armed at boot and petted from the main appliance health loop.
+- **Strict Multi-Architecture Hardware `W^X` & Uncached MMIO Page Tables (`vendor/nakedcore/src/arch/{x86_64,aarch64}/`):**
+  - Mechanically audited on every build by `vendor/nakedcore/tools/audit_baremetal_elf.py` (`3 PT_LOAD` segments with zero `R+W+X` overlap, zero OS syscall instructions, and valid Multiboot2/PVH or ARM64 Image headers):
+    - `.boot` + `.text`: **Read-Only + Executable** (`IA32_EFER.NXE=1, CR0.WP=1, RW=0, NX=0` on `x86-64`; `AP=RO, UXN=1, PXN=0, SCTLR_EL1.WXN=1` on `ARM64`).
+    - `.rodata`: **Read-Only + Non-Executable**.
+    - `.data` + `.bss` + stacks + RAM: **Read-Write + Non-Executable** (`NX=1` / `PXN=1, UXN=1`).
+    - MMIO BARs (such as `Intel e1000` PCIe BAR0 `0x81040000`, Local APIC, `PL011` UART, and `VirtIO-MMIO`): **Uncached / Device-nGnRnE + Non-Executable** (`Ensure_Physical_Mapped (..., Is_MMIO => True)`).
+- **Unmapped Guard Pages:** Physical page `0x0000_0000` (`x86-64` NULL trap), `__bsp_guard_page` (below 256 KiB BSP stack), and `__ap_guard_page` (below AP stack arena) are unmapped.
+- **Per-Core Zeroized Static Secondary Stack (`vendor/nakedcore/runtime*/adainclude/s-secsta.adb`):** Zero dynamic heap; per-CPU static slices eliminate SMP secondary-stack races, and every released frame is scrubbed to `0x00`.
+- **Hardware Watchdog (`arch/x86_64/nakedkv_watchdog.*`):** IB700 watchdog (`0x443`/`0x441`) armed at boot and petted from the main appliance health loop.
 
 ---
 
 ## 3. Trusted Computing Base (TCB) Inventory
 
-NakedKV eliminates the ~30-million-line Linux kernel, systemd, container runtime, OpenSSL C heap, and POSIX libc from the appliance TCB (`nakedkv.elf` = **`202 KiB`** total across all 17 verified SPARK packages + SMP + VirtIO-Net + Intel `e1000` + `SPARKNaCl`).
+NakedKV eliminates the ~30-million-line Linux kernel, systemd, container runtime, OpenSSL C heap, and POSIX libc from the appliance TCB (`x86-64` `nakedkv.elf` = **`229 KiB`**, `ARM64` `nakedkv.elf` = **`276 KiB`**), and delegates its bare-metal runtime, VirtIO split-ring math, and RFC 9293 TCP/IP protocol engine to **`NakedCore`** (`vendor/nakedcore`).
 
 | Component | Location | `SPARK_Mode` | Verification Method | TCB Role |
 | :--- | :--- | :---: | :--- | :--- |
@@ -69,6 +69,6 @@ NakedKV eliminates the ~30-million-line Linux kernel, systemd, container runtime
 | HA Replication & Fencing | `replication/nakedkv_replication.*` | **On** | `gnatprove` + `ReplicationFailover.tla` | Circular primary log, monotonic fencing tokens, split-brain prevention |
 | Worker Queues & Transactions | `workers/nakedkv_workers.*` | **On** | `gnatprove` + `MultiKeyTransactions.tla` | Atomic cross-shard `MSET`/`MGET`, `MULTI`/`EXEC`/`DISCARD`, command coordinator |
 | Signed Mgmt & Update Plane | `management/nakedkv_mgmt.*` | **On** | `gnatprove` + 2-node QEMU & `e1000` tests | Ed25519-verified provisioning, `VERIFYUPDATE`, HA failover, live migration |
-| Minimal ZFP Runtime | `runtime/adainclude/*` | Off (Trusted) | Audited (~300 LOC) + zeroized sec-stack | `System`, `Parameters`, static zeroized `Secondary_Stack`, `memcpy`/`memset` |
-| x86-64 W^X Boot, NUMA & SMP | `boot/*`, `arch/x86_64/*` | Off (Trusted) | 4-core `pc` & `q35` 2-NUMA + VT-d QEMU tests | Multiboot2, 4 KiB W^X PTEs, ACPI MADT/SRAT/DMAR, Local APIC SMP |
-| Intel `e1000`, VirtIO-Net & TCP | `drivers/*`, `network/*` | Off (Trusted) | Live `e1000` & `VirtIO-Net` `:6379/:6380/:6381` tests | PCI, Intel `8254x`/`82574L` MMIO DMA, VirtIO DMA, IB700 watchdog, TCP + RTO |
+| `NakedCore` TCP/IP & Split-Ring | `vendor/nakedcore/src/{networking,drivers/virtio}/*` | **On** | `NakedCore` `gnatprove` (`1,394 / 1,394` VCs proved) | Verified Ethernet/ARP/IPv4/ICMP/11-state RFC 9293 TCP & VirtIO `Split_Ring` |
+| `NakedCore` ZFP Runtimes & Boot/SMP | `vendor/nakedcore/{runtime*,src/arch,src/boot,src/cpu}` | Off (Trusted) | ELF Zero-OS audit + 4-core `x86-64` & `ARM64` QEMU suites | Per-core zeroized sec-stack, `x86-64` & `ARM64` `W^X` boot, ACPI/FDT, APIC/PSCI SMP |
+| Intel `e1000` & Multi-Port Net Glue | `arch/*`, `drivers/*`, `network/*` | Off (Trusted) | Live `e1000` & `VirtIO` (`x86-64` & `ARM64`) `:6379/:6380/:6381` suites | Intel `8254x`/`82574L` MMIO DMA, IB700 watchdog, ACK-clocked `:6379/:6380/:6381` glue |

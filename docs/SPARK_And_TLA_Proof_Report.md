@@ -1,6 +1,6 @@
 # NakedKV Mandatory Formal Verification & Model-Checking Proof Report
 
-Per Sections 18, 19, 20, 34, and 36, this report documents the exact machine-checked proof obligations, TLA+ state-space results, verified functional properties, non-SPARK hardware TCB components, and explicitly excluded properties across Milestones `M0` – `M15`.
+Per Sections 18, 19, 20, 34, and 36, this report documents the exact machine-checked proof obligations, TLA+ state-space results, verified functional properties, non-SPARK hardware TCB components, and explicitly excluded properties across Milestones `M0` – `M15` and the `NakedCore` multi-architecture foundation (`x86-64` & `ARM64`).
 
 ---
 
@@ -8,12 +8,13 @@ Per Sections 18, 19, 20, 34, and 36, this report documents the exact machine-che
 
 - **Project File:** `verification/spark/nakedkv_spark.gpr` (verified against `SPARKNaCl 4.0.1` contracts via `sparknacl_extern.gpr`)
 - **Provers Used:** Z3 `4.13.0`, cvc5 `1.1.2`, Alt-Ergo `2.4.0` (`--level=2`)
-- **Units Analyzed:** **`17`** (**`227` out of `227`** subprograms and packages analyzed, 100% `SPARK_Mode => On`)
+- **NakedKV Database Core Units Analyzed:** **`17`** (**`227` out of `227`** subprograms and packages analyzed, 100% `SPARK_Mode => On`)
+- **Underlying `NakedCore` Verified Infrastructure (`vendor/nakedcore`):** Adds `NakedCore`'s own `SPARK_Mode => On` Ethernet/ARP/IPv4/ICMP/11-state RFC 9293 TCP stack (`NakedCore.Networking.*`), `Virtio.Split_Ring`, and `Memory.Pages` (`1,394 / 1,394` VCs proved in `vendor/nakedcore/verification/spark/nakedcore_spark.gpr`)
 - **`pragma Assume` Count:** **`0`**
 - **Suppressed / Justified Proof Failures (`pragma Annotate`):** **`0`**
 - **Unproved Verification Conditions:** **`0`**
 
-| Proof Category | Total Obligations | Flow Analysis | SMT Provers (Z3 / cvc5 / Alt-Ergo) | Justified | Unproved |
+| Proof Category (`NakedKV` Core) | Total Obligations | Flow Analysis | SMT Provers (Z3 / cvc5 / Alt-Ergo) | Justified | Unproved |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Initialization | `490` | `490` | `0` | `0` | **`0`** |
 | Non-Aliasing | `30` | `30` | `0` | `0` | **`0`** |
@@ -62,14 +63,13 @@ Per Sections 18, 19, 20, 34, and 36, this report documents the exact machine-che
 
 ## 4. Non-SPARK Components, Excluded Properties & Known Limitations
 
-1. **Non-SPARK Hardware & Transport Components (`SPARK_Mode => Off`):**
-   - `boot/multiboot2_entry.S` (~477 LOC x86-64 assembly: Multiboot2 entry, 4 KiB `W^X` + 2 MiB NX/UC-MMIO page tables, unmapped NULL & stack guard pages, 64-bit GDT, SMP AP `0x8000` trampoline, ISR stubs).
-   - `runtime/adainclude/*` (~300 LOC Zero-Footprint `x86_64-elf` Ada runtime + static zeroized `System.Secondary_Stack`).
-   - `arch/x86_64/*` (`nakedkv_x86_io`, `nakedkv_serial`, `nakedkv_platform`: port/MMIO registers, IDT, ACPI RSDP/RSDT/XSDT/MADT/SRAT-NUMA/DMAR-VT-d parser, Local APIC `INIT-SIPI-SIPI` and cache-line worker mailboxes).
-   - `drivers/*` (`nakedkv_pci`, `nakedkv_nic`, `nakedkv_e1000`, `nakedkv_virtio_net`, `nakedkv_watchdog`: PCI config space, physical Intel `8254x`/`82574L` `e1000` MMIO DMA rings, VirtIO split DMA rings, IB700 watchdog).
-   - `network/*` (`nakedkv_bare_net`: Ethernet/ARP/IPv4/ICMP/TCP state machine with RTO retransmission & idle timeout sweep across `:6379`, `:6380`, and `:6381`).
+1. **Non-SPARK Hardware & Transport Adaptation Components (`SPARK_Mode => Off`):**
+   - `vendor/nakedcore/{runtime,runtime_aarch64}` and `vendor/nakedcore/src/{arch,boot,cpu,drivers}`: Freestanding SMP-safe Zero-Footprint Ada runtimes with per-core zeroized secondary stacks, `x86-64` Multiboot2/PVH & `ARM64` `EL1` `W^X` page tables, ACPI/FDT discovery, Local APIC `INIT-SIPI-SIPI` & ARM `PSCI CPU_ON` SMP bring-up, 16550A/`PL011` UARTs, and VirtIO PCI/MMIO transport bindings (note: `Virtio.Split_Ring` and `NakedCore.Networking.{IPv4,ARP,ICMP,TCP,Stack}` are `SPARK_Mode => On`!).
+   - `boot/nakedkv_main.adb` & `boot/nakedkv_appliance_state.ads`: Portable bare-metal appliance orchestration over `NakedCore.Boot` and `NakedCore.CPU`.
+   - `arch/{x86_64,aarch64}/*` & `drivers/*`: Physical-class Intel `8254x`/`82574L` `e1000` PCIe MMIO DMA driver (`x86-64`), IB700 hardware watchdog (`x86-64`), `RDRAND`/counter entropy seeding, and unified `e1000`/`VirtIO-Net` NIC dispatcher.
+   - `network/nakedkv_bare_net.*`: Multi-port (`:6379` `RESP2`/`RESP3`, `:6380` Ed25519-signed management, `:6381` `ChaCha20-Poly1305` AEAD) ACK-clocked TX buffer and SMP worker dispatch adapter over `NakedCore.Networking.Stack`.
 2. **Excluded Properties & Limitations:**
    - **Refinement Gap:** Correspondence between TLA+ actions (`TenantIsolation.tla`, `ShardOwnership.tla`, `MultiKeyTransactions.tla`, `ReplicationFailover.tla`) and SPARK procedures is maintained via architectural traceability and differential/integration testing, not mechanically linked refinement proofs.
-   - **Bare-Metal Concurrency & Hardware Boundary:** `gnatprove` verifies sequential and contract properties of all 17 SPARK packages against `SPARKNaCl 4.0.1` contracts; hardware memory-ordering (`mfence`, `lock xaddq`, `xchgb`), `W^X` PTE enforcement, and `VirtIO-Net` / `Intel e1000` DMA coherency are validated via 4-core QEMU SMP execution.
+   - **Bare-Metal Concurrency & Hardware Boundary:** `gnatprove` verifies sequential and contract properties of all 17 NakedKV SPARK packages and `NakedCore`'s SPARK networking/virtio packages; hardware memory-ordering (`__atomic_*`, `mfence`/`dmb ish`), `W^X` PTE enforcement, and `VirtIO-Net` / `Intel e1000` DMA coherency are validated via 4-core `x86-64` and 4-core `ARM64` QEMU SMP execution.
    - **Microarchitectural Side Channels:** Logical/memory non-interference and constant-time crypto primitives do not eliminate shared CPU cache timing or DRAM controller bandwidth contention across co-hosted tenants (use Mode C dedicated servers where hardware isolation is required).
-   - **Physical Silicon Scope (`M11`):** Bare-metal execution is verified on emulated 4-core `x86-64` appliances (`qemu-system-x86_64` on `pc` + `VirtIO-Net` and `q35` + `Intel e1000` + 2-NUMA + Intel VT-d) on an Apple M1 (`arm64`) development host; physical x86-64 server silicon boot and physical RAPL/NIC benchmarks (`E3–E12`) follow `docs/Physical_Hardware_Deployment_M11.md`.
+   - **Physical Silicon Scope (`M11`):** Bare-metal execution is verified on 4-core `x86-64` (`pc` + `VirtIO-Net`, `q35` + `Intel e1000` + 2-NUMA + Intel VT-d, and 2-node cluster) and 4-core `ARM64` (`virt` Cortex-A57 + `VirtIO-MMIO`) QEMU appliances; physical server silicon burn-in and physical RAPL/NIC wattage benchmarks (`E3–E12`) follow `docs/Physical_Hardware_Deployment_M11.md`.

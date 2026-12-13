@@ -1,14 +1,13 @@
 ------------------------------------------------------------------------------
 --  NakedKV_E1000 — Bare-Metal Intel 8254x Gigabit Ethernet MMIO DMA Driver --
---  Implements Sections 3 & 14 (Physical Intel Ethernet NIC Support):       --
+--  Built on NakedCore.Arch.X86_64.IO & NakedCore.Arch.X86_64.Platform:     --
 --    * Supports Intel 82540EM (0x100E), 82545EM (0x100F), 82574L (0x10D3)  --
---    * 32-entry 16B-aligned RX & TX DMA Descriptor Rings                   --
---    * Hardware Ethernet CRC/FCS offload (TCTL.PSP + TXD.CMD.IFCS)         --
---    * Hardware Interrupt Throttling Moderation (ITR) & Poll-Mode Masking  --
+--    * Dynamic Uncached MMIO page mapping via Ensure_Physical_Mapped       --
+--    * 32-entry 16B-aligned RX & TX DMA Descriptor Rings + Zeroization     --
 ------------------------------------------------------------------------------
-with Interfaces;         use Interfaces;
-with NakedKV_Types;      use NakedKV_Types;
-with NakedKV_VirtIO_Net; use NakedKV_VirtIO_Net;
+with Interfaces;     use Interfaces;
+with NakedKV_Types;  use NakedKV_Types;
+with NakedKV_HW_Ext; use NakedKV_HW_Ext;
 
 package NakedKV_E1000 is
 

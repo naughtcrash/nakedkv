@@ -1,16 +1,17 @@
 ------------------------------------------------------------------------------
---  NakedKV_Bare_Net — Bare-Metal Multi-Port TCP Stack (:6379, :6380, :6381)--
---    Port 6379: RESP2 Customer Data Plane (M4, M6, M7, M8 DRR/Quotas)      --
---    Port 6380: Ed25519-Signed Cloud Management, HA & Migration Plane (M9) --
+--  NakedKV_Bare_Net — Multi-Port Appliance Transport on NakedCore TCP      --
+--  Built directly on NakedCore.Networking.Stack & NakedCore.Networking.TCP --
+--  (100% SPARK_Mode => On 11-state RFC 9293 TCP, ARP, IPv4, ICMP):         --
+--    Port 6379: RESP2 & RESP3 Customer Data Plane (M4, M6, M7, M8 DRR)     --
+--    Port 6380: Ed25519-Signed Cloud Management, Updates, HA & Migration   --
 --    Port 6381: X25519+Ed25519+ChaCha20-Poly1305 AEAD Data Plane (M10)     --
 ------------------------------------------------------------------------------
-with Interfaces;         use Interfaces;
-with NakedKV_Types;      use NakedKV_Types;
-with NakedKV_Crypto;     use NakedKV_Crypto;
-with NakedKV_VirtIO_Net; use NakedKV_VirtIO_Net;
-with NakedKV_NIC;        use NakedKV_NIC;
-with NakedKV_Workers;    use NakedKV_Workers;
-with NakedKV_Mgmt;       use NakedKV_Mgmt;
+with Interfaces;      use Interfaces;
+with NakedKV_Types;   use NakedKV_Types;
+with NakedKV_Crypto;  use NakedKV_Crypto;
+with NakedKV_HW_Ext;  use NakedKV_HW_Ext;
+with NakedKV_Workers; use NakedKV_Workers;
+with NakedKV_Mgmt;    use NakedKV_Mgmt;
 
 package NakedKV_Bare_Net is
 
@@ -20,6 +21,15 @@ package NakedKV_Bare_Net is
    Default_RESP_Port     : constant Unsigned_16 := 6379;
    Default_Mgmt_Port     : constant Unsigned_16 := 6380;
    Default_TLS_AEAD_Port : constant Unsigned_16 := 6381;
+
+   procedure Register_SMP_Workers;
+
+   procedure Verify_Simultaneous_Multicore
+     (Online_Count : Positive;
+      Verified     : out Boolean);
+
+   function Core_Executed_Ops (C : Core_ID) return Unsigned_64;
+   procedure Increment_BSP_Ops;
 
    procedure Init_Network_Stack
      (Local_MAC         : MAC_Address;
@@ -32,7 +42,6 @@ package NakedKV_Bare_Net is
       Now_Ticks : Tick_Type;
       Did_Work  : out Boolean);
 
-   --  TCP Retransmission (RTO) & Idle Connection Timeout Reclamation (Section 14)
    procedure Sweep_Network_Timers
      (Inst      : in out NakedKV_Instance;
       Now_Ticks : Tick_Type);

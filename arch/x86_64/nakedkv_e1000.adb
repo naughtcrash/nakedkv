@@ -1,6 +1,7 @@
 with System;
-with System.Storage_Elements; use System.Storage_Elements;
-with NakedKV_X86_IO;          use NakedKV_X86_IO;
+with System.Storage_Elements;        use System.Storage_Elements;
+with NakedCore.Arch.X86_64.IO;       use NakedCore.Arch.X86_64.IO;
+with NakedCore.Arch.X86_64.Platform;
 
 package body NakedKV_E1000 is
 
@@ -28,19 +29,19 @@ package body NakedKV_E1000 is
    REG_RAH0   : constant Unsigned_64 := 16#5404#;
 
    --  Control & Descriptor Bitmasks
-   CTRL_SLU       : constant Unsigned_32 := 16#0000_0040#; --  Set Link Up
-   CTRL_ASDE      : constant Unsigned_32 := 16#0000_0020#; --  Auto-Speed Detection
-   CTRL_RST       : constant Unsigned_32 := 16#0400_0000#; --  Device Reset
+   CTRL_SLU       : constant Unsigned_32 := 16#0000_0040#;
+   CTRL_ASDE      : constant Unsigned_32 := 16#0000_0020#;
+   CTRL_RST       : constant Unsigned_32 := 16#0400_0000#;
 
    RCTL_EN        : constant Unsigned_32 := 16#0000_0002#;
    RCTL_SBP       : constant Unsigned_32 := 16#0000_0004#;
    RCTL_UPE       : constant Unsigned_32 := 16#0000_0008#;
    RCTL_MPE       : constant Unsigned_32 := 16#0000_0010#;
-   RCTL_BAM       : constant Unsigned_32 := 16#0000_8000#; --  Broadcast Accept
-   RCTL_SECRC     : constant Unsigned_32 := 16#0400_0000#; --  Strip Ethernet CRC
+   RCTL_BAM       : constant Unsigned_32 := 16#0000_8000#;
+   RCTL_SECRC     : constant Unsigned_32 := 16#0400_0000#;
 
    TCTL_EN        : constant Unsigned_32 := 16#0000_0002#;
-   TCTL_PSP       : constant Unsigned_32 := 16#0000_0008#; --  Pad Short Packets
+   TCTL_PSP       : constant Unsigned_32 := 16#0000_0008#;
    TCTL_CT_15     : constant Unsigned_32 := 16#0000_00F0#;
    TCTL_COLD_FULL : constant Unsigned_32 := 16#0004_0000#;
 
@@ -153,6 +154,7 @@ package body NakedKV_E1000 is
       MAC_Out   : out MAC_Address;
       Success   : out Boolean)
    is
+      Map_OK  : Boolean;
       Discard : Unsigned_32;
       RAL_Val : Unsigned_32;
       RAH_Val : Unsigned_32;
@@ -165,7 +167,17 @@ package body NakedKV_E1000 is
       Success   := False;
       Driver_Up := False;
 
-      if MMIO_Base = 0 or else MMIO_Base >= 16#1_0000_0000# then
+      if MMIO_Base = 0 then
+         return;
+      end if;
+
+      --  Map the 128 KiB PCIe BAR0 region as Uncached MMIO via NakedCore
+      NakedCore.Arch.X86_64.Platform.Ensure_Physical_Mapped
+        (Phys_Base  => MMIO_Base,
+         Size_Bytes => 16#0002_0000#,
+         Is_MMIO    => True,
+         Success    => Map_OK);
+      if not Map_OK then
          return;
       end if;
 
@@ -214,7 +226,6 @@ package body NakedKV_E1000 is
          end if;
       end if;
 
-      --  Program Receive Address 0 (RAL0 / RAH0 with Address Valid bit 31)
       Write_Reg
         (REG_RAL0,
          Unsigned_32 (MAC_Out (1))
@@ -227,7 +238,6 @@ package body NakedKV_E1000 is
          or Unsigned_32 (MAC_Out (5))
          or Shift_Left (Unsigned_32 (MAC_Out (6)), 8));
 
-      --  Clear Multicast Table Array (128 dwords)
       for M in Unsigned_64 range 0 .. 127 loop
          Write_Reg (REG_MTA + M * 4, 0);
       end loop;
@@ -255,7 +265,6 @@ package body NakedKV_E1000 is
         (REG_RCTL,
          RCTL_EN or RCTL_SBP or RCTL_UPE or RCTL_MPE or RCTL_BAM or RCTL_SECRC);
       Memory_Fence;
-      --  Advance RDT after RCTL.EN=1 so hardware/QEMU wakes RX DMA ring
       Write_Reg (REG_RDT, Unsigned_32 (Num_Desc - 1));
 
       --  5. Initialize 32-Descriptor TX DMA Ring
@@ -324,7 +333,6 @@ package body NakedKV_E1000 is
          Received  := True;
       end if;
 
-      --  Zeroize recycled RX DMA buffer & return descriptor to NIC hardware
       for I in 1 .. Len loop
          RX_Bufs (RX_Cur)(I) := 0;
       end loop;
